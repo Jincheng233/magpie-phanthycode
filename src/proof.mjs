@@ -90,7 +90,9 @@ export function inferenceCanonical({
     sha256B64Url(body ?? ""),
     sha256B64Url(requiredString(authorization, "inferenceCanonical: authorization")),
     sha256B64Url(requiredString(inferenceToken, "inferenceCanonical: inferenceToken")),
-    requiredString(requestId, "inferenceCanonical: requestId"),
+    // 官方桥对这一段是 `e.get("x-request-id") ?? ""`：入站没带 x-phanthy-request 时就是空串
+    //（1.0.5 及以前这里是 requiredString，宿主没给也硬造一个 UUID 填进去）。
+    optionalString(requestId),
   ]
   const tail = [optionalString(sessionId), optionalString(expertId), optionalString(skillNames)]
   return [INFERENCE_PREFIX, ...head, ...tail].join(LF)

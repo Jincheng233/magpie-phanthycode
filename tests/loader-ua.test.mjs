@@ -172,6 +172,7 @@ test("12 段推理证明用 inference 私钥签：identity / device 都验不过
     authorization: sent.authorization,
     inferenceToken: token,
     requestId: sent["x-request-id"],
+    sessionId: sent["x-claude-code-session-id"],
   })
 
   assert.equal(verifyCanonical(importPublicKey(record.inferencePublicKey), canonical, sent["x-phanthy-proof-signature"]), true)

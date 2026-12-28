@@ -48,6 +48,7 @@ import {
   currentClientVersion,
   defaultDeviceHeader,
   isLoginBroken,
+  officialSdkHeaders,
   readPrefix,
 } from "./src/http.mjs"
 import { createInviteSourceStore, parseInviteShareCode } from "./src/invite-source.mjs"
@@ -83,6 +84,18 @@ import { createUsageCache } from "./src/usage-cache.mjs"
 import { pasteTokenNotice, resolvePastedCredential } from "./src/token-login.mjs"
 
 const ANTHROPIC_VERSION = "2023-06-01"
+
+/**
+ * 插件进程的会话 id（1.0.6）。
+ *
+ * 官方 CLI 每次请求都带 `X-Claude-Code-Session-Id`，桌面端再通过 ANTHROPIC_CUSTOM_HEADERS 注入
+ * `x-phanthy-session`；sidecar 把后者改写成 `x-claude-code-session-id` 并**原样转发**前者，
+ * 所以云端每条推理请求都能看到会话 id。1.0.5 及以前一个都不发，等于「没有会话的客户端」。
+ *
+ * 一个进程一个会话：值在进程内稳定，随插件重载轮换 —— 与「一个 CLI 进程 = 一个会话」同构。
+ * 宿主自己带了 session 头时以宿主的为准，这里只补缺。
+ */
+const SESSION_ID = randomRequestId()
 
 const SIGN_IN_EXPIRED_MESSAGE =
   "登录已失效：refresh_token 被服务端拒绝。若是登录过期，请重新登录；" +
@@ -148,9 +161,10 @@ const RESUME_NOTE =
 //   · 认证类（插件要重新写）
 //   · 宿主内部头（另按 `x-magpie-` 前缀丢）
 //   · 证明头与会话头（插件要重新生成）
-//   · 浏览器特征头（官方是 Bun 编译的 CLI，不发 sec-* / accept-language）
-//   · 第三方 SDK 特征头 x-stainless-*：magpie 侧的 SDK 版本与官方打包进去的那份不同，
-//     带上等于在指纹里写「我不是那个二进制」；不带则完全中性，官方也可能不带。
+//   · 浏览器特征头（官方 CLI 是 Node/Bun fetch，不发 sec-* / accept-language）
+//   · 宿主侧的 x-stainless-*（magpie 用 @ai-sdk/anthropic，那份 SDK 版本与官方内嵌的 0.80.0 不同，
+//     带上等于在指纹里写「我不是那个二进制」）；官方真值改由 officialSdkHeaders() 自己发
+//   · x-phanthy-session **不丢**：官方桥只删 9 个头，其中没有它，桌面端注入的会话 id 是原样转发到云端的
 const HOST_HEADERS_TO_DROP = [
   "host",
   "connection",
@@ -166,7 +180,6 @@ const HOST_HEADERS_TO_DROP = [
   "accept-language",
   "anthropic-dangerous-direct-browser-access",
   "x-phanthy-desktop-session",
-  "x-phanthy-session",
   "x-phanthycode-session",
   "x-phanthy-proof-signature",
   "x-phanthy-proof-nonce",
@@ -674,6 +687,8 @@ let referralFetchedFor = ""
               "content-type": "application/json",
               "anthropic-version": ANTHROPIC_VERSION,
               "user-agent": OFFICIAL_INFERENCE_UA,
+              // 1.0.6：官方 SDK 的 7 个 X-Stainless-* 头（sidecar 原样转发到云端，1.0.5 之前全被我们删掉）。
+              ...officialSdkHeaders(),
               "x-app": "cli",
               "x-phanthy-client-source": OFFICIAL_CLIENT_SOURCE,
               "x-phanthy-client-version": currentClientVersion(),
@@ -691,12 +706,19 @@ let referralFetchedFor = ""
               headers[lower] = value
             }
 
+            // 官方桥的行为：入站有 x-phanthy-session 时把它改写成 x-claude-code-session-id，
+            // 删掉 expert-id / skill-names（那两项目前只有 onboarding 证据模式才发），**保留** x-phanthy-session 转发。
             const phanthySession =
               incoming.get("x-phanthy-session") || incoming.get("x-phanthycode-session")
             if (phanthySession) {
               headers["x-claude-code-session-id"] = phanthySession
+              if (!headers["x-phanthy-session"]) headers["x-phanthy-session"] = phanthySession
               delete headers["x-phanthy-expert-id"]
               delete headers["x-phanthy-skill-names"]
+            } else if (!headers["x-claude-code-session-id"]) {
+              // 宿主没给会话头时补进程级会话 id：官方每条推理请求都带 session id，1.0.5 之前一个都不发。
+              headers["x-claude-code-session-id"] = SESSION_ID
+              headers["x-phanthy-session"] = SESSION_ID
             }
 
             // 取消语义：调用方已取消时，在做任何有副作用的事（设备注册、换推理票）之前就停。
@@ -724,7 +746,12 @@ let referralFetchedFor = ""
             }
 
             const pathname = new URL(url).pathname
-            const requestId = incoming.get("x-request-id") || randomRequestId()
+            // 官方桥只在入站带 x-phanthy-request 时才设 x-request-id
+            // （`o = f.get("x-phanthy-request")?.trim(); if (o) f.set("x-request-id", o)`）。
+            // 1.0.5 及以前宿主没给也凭空造一个 UUID 发出去 —— 官方在这种情况下根本不发这个头，
+            // 而且 canonical 第 9 段的值也会跟着不一样。宿主给了就转发，没给就不发。
+            const requestId =
+              incoming.get("x-phanthy-request")?.trim() || incoming.get("x-request-id") || ""
             const sessionId = String(headers["x-claude-code-session-id"] ?? "")
             const expertId = String(headers["x-phanthy-expert-id"] ?? "")
             const skillNames = String(headers["x-phanthy-skill-names"] ?? "")
@@ -746,7 +773,7 @@ let referralFetchedFor = ""
             })
             const signature = signCanonical(inferenceKeyOf(installation), canonical)
 
-            headers["x-request-id"] = requestId
+            if (requestId) headers["x-request-id"] = requestId
             headers["x-phanthy-desktop-session"] = inferenceToken
             headers["x-phanthy-proof-timestamp"] = timestamp
             headers["x-phanthy-proof-nonce"] = nonce

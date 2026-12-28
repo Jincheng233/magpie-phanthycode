@@ -47,6 +47,62 @@ export const OFFICIAL_UA = OFFICIAL_DATA_UA
 
 export const OFFICIAL_CLIENT_SOURCE = "desktop"
 
+/**
+ * 官方内嵌的 Anthropic SDK 版本。2026-12-28 从 2.56.3 安装包里的 claude-sidecar.exe 实测：
+ * SDK 常量 `qU = "0.80.0"`，sidecar 用它构造 X-Stainless-* 头并原样转发到云端。
+ */
+export const OFFICIAL_SDK_PACKAGE_VERSION = "0.80.0"
+
+/** @anthropic-ai/sdk 的 uK_()：process.platform → X-Stainless-OS */
+function stainlessOs(platform) {
+  const text = String(platform ?? "").toLowerCase()
+  if (text.includes("ios")) return "iOS"
+  if (text === "android") return "Android"
+  if (text === "darwin") return "MacOS"
+  if (text === "win32") return "Windows"
+  if (text === "freebsd") return "FreeBSD"
+  if (text === "openbsd") return "OpenBSD"
+  if (text === "linux") return "Linux"
+  if (text) return `Other:${text}`
+  return "Unknown"
+}
+
+/** @anthropic-ai/sdk 的 KK_()：process.arch → X-Stainless-Arch */
+function stainlessArch(arch) {
+  const text = String(arch ?? "")
+  if (text === "x32") return "x32"
+  if (text === "x86_64" || text === "x64") return "x64"
+  if (text === "arm") return "arm"
+  if (text === "aarch64" || text === "arm64") return "arm64"
+  if (text) return `other:${text}`
+  return "unknown"
+}
+
+/**
+ * 官方 SDK 每次请求都发的 X-Stainless-* 头（照抄 @anthropic-ai/sdk 的 $Sb() node 分支）。
+ *
+ * 1.0.5 之前按 `x-stainless-` 前缀把它们**全删**了 —— 那是从「官方是 Bun 编译的 CLI」推出来的，
+ * 实测是反的：sidecar 的 CLI 就是用 @anthropic-ai/sdk 发请求，这 7 个头每次都进云端。
+ * 现在改成「丢弃宿主带来的（magpie 用 @ai-sdk/anthropic，那份版本号与官方不同），自己按官方真值发」。
+ *
+ * Runtime 报 "node" 而不是 "bun"：官方 vSb() 只认 Deno / EdgeRuntime / [object process]，
+ * Bun 的 globalThis.process 同样满足，所以官方 sidecar 自己发的就是 node。
+ * Runtime-Version 取 `process.version`（带 v 前缀），不是 `process.versions.node`。
+ *
+ * 不发 `x-stainless-timeout`：官方只在传了 client timeout 时才带，本插件不设这个语义。
+ */
+export function officialSdkHeaders(proc = process) {
+  return {
+    "x-stainless-lang": "js",
+    "x-stainless-package-version": OFFICIAL_SDK_PACKAGE_VERSION,
+    "x-stainless-os": stainlessOs(proc?.platform),
+    "x-stainless-arch": stainlessArch(proc?.arch),
+    "x-stainless-runtime": "node",
+    "x-stainless-runtime-version": String(proc?.version ?? "unknown"),
+    "x-stainless-retry-count": "0",
+  }
+}
+
 /** 数据面 / 注册 / 换票要发的客户端版本（供 registration 等模块调用，避免各自硬编码） */
 export function currentClientVersion() {
   return OFFICIAL_APP_VERSION

@@ -6,8 +6,10 @@
 > 首次写成：2026-11-09。**2026-11-12 按桌面端 2.51.0 复核：canonical 仍是 12 段，
 > 新增 `x-app` / `x-phanthy-client-source` / `x-phanthy-client-version` /
 > `x-phanthy-cli-device` 四个头（见 §二之二）。2026-12-28 按桌面端 **2.56.3** 再复核：
-> canonical 12 段、转发头清单、四个证明头全部不变，只是版本号取值要跟着客户端走
-> （见 §二之三）。** 凡本文件与代码冲突，以本文件列出的
+> canonical 12 段、四个证明头不变；**但对「转发前删哪些头」和「官方固定头」两处旧结论有修正** ——
+> 实际删 **9** 个（含 `x-api-key`）、`x-phanthy-session` **不删**、官方 CLI 还发 7 个
+> `X-Stainless-*` 头与会话头、`x-request-id` 只在入站带 `x-phanthy-request` 时才设
+> （见 §二之四，1.0.6 落地）。** 凡本文件与代码冲突，以本文件列出的
 > 二进制证据为准，并同步修代码。
 
 ---
@@ -54,7 +56,7 @@ if (headers.has("x-phanthy-session")) {
 }
 
 // ② 删掉不该透传的
-for (const k of ["host","connection","content-length","transfer-encoding",
+for (const k of ["host","connection","content-length","transfer-encoding","x-api-key",
                  "x-phanthy-desktop-session","x-phanthy-proof-signature",
                  "x-phanthy-proof-nonce","x-phanthy-proof-timestamp"]) {
   headers.delete(k)
@@ -98,6 +100,69 @@ OS 为空、版本还是 2.48.0」的异常组合，风控会把账号记账（2
 
 ⚠ 设备指纹只含平台 / 架构 / 系统版本 / 本机 IPv4 候选，**不含任何对话内容**；
 与官方客户端采集的字段完全一致。
+
+### 二之四 · 官方 SDK 头、会话头与 `x-request-id`（2.56.3 实测，插件 1.0.6 落地）
+
+2026-12-28 把 2.56.3 安装包解开（`7z` 解 NSIS → `claude-sidecar.exe` 122 MB 明文 JS），
+在 CLI 出站头构造 `TP()` 与转发核心 `Cnr()` 两处拿到以下真值。**1.0.5 有几条结论是反的**：
+
+**① 官方 CLI 用的就是 `@anthropic-ai/sdk`，每次请求带 7 个 `X-Stainless-*` 头**
+
+```js
+qU = "0.80.0"                       // SDK 版本
+// node 分支（Bun 下 vSb() 同样返回 "node"：globalThis.process 是 [object process]）
+{
+  "X-Stainless-Lang": "js",
+  "X-Stainless-Package-Version": "0.80.0",
+  "X-Stainless-OS": uK_(process.platform),      // win32 → "Windows"
+  "X-Stainless-Arch": KK_(process.arch),        // x64 → "x64"
+  "X-Stainless-Runtime": "node",
+  "X-Stainless-Runtime-Version": process.version,   // 带 v 前缀，不是 process.versions.node
+  "X-Stainless-Retry-Count": String(重试次数),      // 无条件发
+}
+```
+
+`X-Stainless-Timeout` 只在显式传了 client timeout 时才带。sidecar 转发只删那 9 个头，
+**不删** `X-Stainless-*` → 它们原样进云端。1.0.5 按「官方是 Bun 编译的 CLI 不发 SDK 头」把
+整个前缀丢了，等于每条请求少 7 个官方每次都发的头。1.0.6 改为：宿主带来的那份丢掉
+（magpie 用 `@ai-sdk/anthropic`，SDK 版本不同），自己按真值发（`officialSdkHeaders()`）。
+
+**② 会话头：官方每条请求都有**
+
+```js
+// CLI 出站头（TP）
+"X-Claude-Code-Session-Id": Y1(),          // = 当前 CLI 会话 id，每次启动生成
+"x-phanthy-session": <桌面端通过 ANTHROPIC_CUSTOM_HEADERS 注入>
+// 转发（Cnr 的 K()）
+const C = headers.get("x-phanthy-session")
+if (C) { headers.set("x-claude-code-session-id", C); /* 保留 x-phanthy-session，不删 */ }
+```
+
+`x-phanthy-session` 被改写成 `x-claude-code-session-id` 后**原样转发**（不在 9 个删除项里）。
+`x-phanthy-cli-device` 也是经 `ANTHROPIC_CUSTOM_HEADERS` 注入的（`uI6()` 解析 `Name: value` 多行）。
+1.0.5 把 `x-phanthy-session` 放进丢弃清单、又没有会话头 → 云端看到的是「没有会话的客户端」。
+1.0.6 改为：入站给就用入站的（`x-phanthy-session` 原样转发），没给就补进程级 UUID（两个头同值）。
+
+**③ `x-request-id` 只在入站有 `x-phanthy-request` 时才设**
+
+```js
+const o = f.get("x-phanthy-request")?.trim(); if (o) f.set("x-request-id", o);
+```
+
+没有 `x-phanthy-request` 时官方**不发**这个头，canonical 第 9 段就是空串
+（`e.get("x-request-id") ?? ""`）。1.0.5 及以前宿主没给也凭空造一个 UUID 发出去 ——
+多发一个官方不会发的头，canonical 第 9 段也跟着不一样。1.0.6 改为条件发。
+（第 9 段在 `inferenceCanonical` 里随之从 `requiredString` 放宽成 `optionalString`，与官方 `?? ""` 对齐。）
+
+**④ 另外两条别弄错**
+
+- `x-anthropic-billing-header`（`cc_version=2.1.92.<fingerprint>; cc_entrypoint=cli; cch=00000;`）
+  是 **system prompt 里的文本块**（`ZC1()` 按块切分缓存），**不是 HTTP 头**，不补。
+- `x-phanthy-expert-id` / `x-phanthy-skill-names` 只在 `PHANTHY_ONBOARDING_EVIDENCE=1` 时发，
+  正常使用官方不发；sidecar 删掉入站值后按自己的会话元数据表重填（表为空就不发）。插件不发是对的。
+- 数据面 `qrb()`：`Accept` + `Content-Type` + `User-Agent: phanthy-code-cli/${APP_VERSION}` +
+  `x-phanthy-client-source: desktop` + `Authorization`（`tX4 = process.env.APP_VERSION || "2.1.0"`）；
+  auto-router 候选探测另带 `x-phanthy-cli-device` 与 `x-claude-code-session-id`。
 
 ### 二之三 · 版本号从哪来（2.56.3 实测，插件 1.0.5 落地）
 
@@ -697,4 +762,3 @@ HTTP-date；缺省退避 5s → 20s → 20s，全部钳制在 1–60 秒。
   反过来滥用 `claimed`（把今天已领也报成 `claimed`）会让宿主补一个假的领取时间戳、
   并且当天不再重试，属于契约违规。
 - 错误码词表以 `src/http.mjs` 的 `CODES` 为准，并与 `ERROR-CODES.md §3` 一一对应。
-

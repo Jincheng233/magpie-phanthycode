@@ -1,5 +1,42 @@
 # 更新记录
 
+## 1.0.6 — 2026-12-28
+
+主线是「按 2.56.3 安装包里的明文 JS 把官方固定头补回来」——1.0.5 把 `x-stainless-*` 整类删掉、把
+`x-phanthy-session` 丢掉、又凭空造 `x-request-id`，三处都与官方相反。
+门槛：`node --test tests/*.test.mjs` **739/739**；`node scripts/check.mjs` **50 项全过**。
+
+### 取证（可复现）
+
+- `GET /api/download/client?...` → 302 → COS `PhanthyWork-windows-x64.exe`（93 008 736 B，Last-Modified 2026-12-25）
+- `7z e` 解 NSIS → `claude-sidecar.exe`（121 969 536 B，Bun 单文件，内嵌明文 JS）+ `phanthy-codeo.exe`
+- 关键偏移（十进制，sidecar）：`99907453` canonical 12 段（`.join("\n")`）、`100002537` 转发核心 `Cnr()`、
+  `99629524` CLI 出站头 `TP()`、`97813737` SDK `X-Stainless-*` 构造、`97812719` `qU="0.80.0"`、
+  `98804463` `KQ="2.1.92"`、`99628372` `fI6()`（client-source）、`118670002` 数据面 `qrb()`、
+  `118671625` `tX4 = APP_VERSION || "2.1.0"`
+
+### 修复（画像补全，P0）
+
+- **`X-Stainless-*` 7 个头不再整类丢弃（P0）**：官方 CLI 用 `@anthropic-ai/sdk 0.80.0`，每次请求都发
+  `Lang/Package-Version/OS/Arch/Runtime/Runtime-Version/Retry-Count`；sidecar 转发时只删 9 个头，
+  不含 `x-stainless-*`。1.0.5 的「官方是 Bun 编译的 CLI 不发 SDK 头」是错的。新增 `officialSdkHeaders()`
+  （`src/http.mjs`）：照抄官方 `$Sb()` node 分支（`uK_`/`KK_` 映射），`Runtime: node`（Bun 下官方 `vSb()`
+  同样返回 node）、`Runtime-Version: process.version`（带 v，不是 `process.versions.node`）、`Retry-Count: 0`；
+  宿主带来的那份按前缀丢弃，由官方真值覆盖。不发 `x-stainless-timeout`（官方只在显式传 timeout 时带）。
+- **会话头不再缺席（P0）**：官方每条推理都带 `x-claude-code-session-id`，`x-phanthy-session` 原样转发。
+  1.0.6 入站给 `x-phanthy-session` / `x-phanthycode-session` 就用它（并把 `x-phanthy-session` 回写成同值、
+  不再删除），没给就补进程级 UUID（`SESSION_ID`，两个头同值，进程内稳定）。
+- **`x-request-id` 只在入站有 `x-phanthy-request` 时才发（P0）**：官方 `o = f.get("x-phanthy-request")?.trim();
+  if (o) f.set("x-request-id", o)`，没给就不发。1.0.5 凭空造 UUID。`inferenceCanonical` 第 9 段随之
+  从 `requiredString` 放宽成 `optionalString`（与官方 `?? ""` 对齐）。
+- **`x-phanthy-session` 从丢弃清单移除**：官方 9 个删除项里没有它。
+
+### 测试
+
+- 新增 `tests/chan-e-official-headers.test.mjs` 10 例：SDK 真值 / OS·Arch 映射 / 宿主污染覆盖 /
+  会话头补齐与透传 / `x-request-id` 三态（无、`x-phanthy-request`、`x-request-id`）/ 不发 timeout。
+- `tests/loader-ua.test.mjs` 的 12 段验签用例补传 `sessionId`（新行为下 canonical 第 10 段非空）。
+
 ## 1.0.5 — 2026-12-28
 
 主线是「别让客户端画像出卖自己」：版本号不再写死、请求节奏更像单个真人客户端、错误串不再回显凭据。
