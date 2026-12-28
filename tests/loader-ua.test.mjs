@@ -1,5 +1,6 @@
 import test, { after, beforeEach } from "node:test"
 import assert from "node:assert/strict"
+import { BASE_CLIENT_VERSION, dataUserAgent } from "../src/client-version.mjs"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -86,10 +87,10 @@ test("宿主注入的 user-agent 不会透传给上游：上游只看到官方�
   assert.ok(!String(sent["user-agent"]).startsWith("magpie"))
   assert.equal(sent["x-app"], "cli")
   assert.equal(sent["x-phanthy-client-source"], "desktop")
-  assert.equal(sent["x-phanthy-client-version"], "2.51.0")
+  assert.equal(sent["x-phanthy-client-version"], BASE_CLIENT_VERSION)
   const device = JSON.parse(Buffer.from(sent["x-phanthy-cli-device"], "base64url").toString("utf8"))
   assert.equal(device.version, 1)
-  assert.equal(device.cliVersion, "2.51.0")
+  assert.equal(device.cliVersion, BASE_CLIENT_VERSION)
   assert.equal(typeof device.platform, "string")
   assert.equal(typeof device.arch, "string")
   assert.equal(typeof device.osRelease, "string")

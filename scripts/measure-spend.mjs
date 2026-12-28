@@ -1,3 +1,4 @@
+import { dataUserAgent } from "../src/client-version.mjs"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 
@@ -11,7 +12,7 @@ const store = JSON.parse(readFileSync(homedir() + "/.config/magpie/plugin-auth.j
 const auth = store.phanthycode ?? store.phanthy ?? {}
 const HEADERS = {
   authorization: `Bearer ${auth.access || auth.key}`,
-  "user-agent": "phanthy-code-cli/2.51.0",
+  "user-agent": dataUserAgent(),
   "x-phanthy-client-source": "desktop",
   accept: "application/json",
 }

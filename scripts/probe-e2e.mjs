@@ -1,3 +1,4 @@
+import { BASE_CLIENT_VERSION, dataUserAgent } from "../src/client-version.mjs"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
 
 import { readImportedAccess } from "../src/local-import.mjs"
@@ -5,10 +6,10 @@ import { fingerprint } from "../src/credential.mjs"
 import { fetchProfile } from "../src/phanthy-api.mjs"
 
 const BASE = "https://code.phanthy.com"
-const UA = "phanthy-code-cli/2.51.0"
+const UA = dataUserAgent()
 const EDITION = "phanthy_work"
 const PLATFORM = "windows"
-const VERSION = "2.51.0"
+const VERSION = BASE_CLIENT_VERSION
 const MODEL = process.argv[2] ?? "Phanthy-fast"
 
 const b64url = (buf) => Buffer.from(buf).toString("base64url")

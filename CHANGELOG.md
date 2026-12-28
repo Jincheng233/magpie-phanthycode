@@ -1,5 +1,52 @@
 # 更新记录
 
+## 1.0.5 — 2026-12-28
+
+主线是「别让客户端画像出卖自己」：版本号不再写死、请求节奏更像单个真人客户端、错误串不再回显凭据。
+门槛：`node --test tests/*.test.mjs` **729/729**；`node scripts/check.mjs` **50 项全过**。
+
+### 修复（版本与指纹）
+
+- **版本号硬编码过期（R1，P0）**：插件一直发 `x-phanthy-client-version: 2.51.0` 与 `phanthy-code-cli/2.51.0`，而 2026-12-28 实测官方桌面端已是 **2.56.3**（`GET /api/download/client?edition=work&platform=windows&version=latest` → 302 → COS `releases/work/latest/PhanthyWork-windows-x64.exe`，PE `FileVersion=2.56.3`、`Last-Modified: 2026-12-25`）。落后 5 个小版本的版本号配上「来源=桌面端」，正是最容易进风控记账的组合。新增 `src/client-version.mjs` 四级解析链：`PHANTHY_CLIENT_VERSION` → 本机官方客户端 PE `FileVersion` / macOS `Info.plist` 自解析（5 分钟 TTL，`PHANTHY_DISABLE_LOCAL_PROBE=1` 可关）→ 基线 `2.56.3`（`BASE_PROBED_AT = 2026-12-28`）。版本头、`x-phanthy-cli-device.cliVersion`、数据面 UA、注册 body 的 `version`（原写死 `2.51.0`）全部同源。远端协商只留给运维脚本，**运行时绝不探测**——官方 sidecar 不会去查自己的下载页。
+- **设备指纹报脏 IP 且永不过期（R1，P0）**：`x-phanthy-cli-device.ipCandidates` 原先直取 `os.networkInterfaces()`，把 `127.0.0.1`、`169.254.*`、`internal` 网卡一起发上去，而且是模块级常量、进程活多久就陈旧多久。现只收可用公网形态 IPv4（去回环 / APIPA / `0.*` / 广播 / internal），去重后取前 4，并加 60 秒 TTL 重算。
+
+### 修复（节奏与并发）
+
+- **429/503 完全不退避（P1）**：数据面 `get()` 原先一条都不重试，429 直接把上游文案丢给宿主。现 GET 在 `retry-after` 预算内（钳 1–60 秒，单次总预算 8 秒）最多再试 2 次，缺省退避 5s→20s→20s；**计费生成（POST）永不自动重试**；3xx 仍是 502 `upstream_unavailable`、不跟随跳转。
+- **403 换票风暴（P1）**：`refreshInferenceToken` 原先无单飞、无退避、无抖动，多请求同时 403 会各自换票，等于把「同一把钥被并发重签」写在脸上。现换票走独立锁 `inferenceRenewLock`（`replayMs` 3000，不挪用登录用的 `refreshLock`），重试前 250ms→500ms 退避 + 0–125ms 抖动，并检查调用方 signal。
+- **并发闸门 4 → 1（P1）**：`package.json` 的 `magpie.maxConcurrency` 改为 1，与官方单体客户端一致。
+- **签到设备失败无上限（R10，P2）**：`deviceFailures` 加 64 条 FIFO 上限，长跑不再无界增长。
+
+### 修复（身份与密钥）
+
+- **身份「读不出来」被当成「没有记录」（R5/R8，P1）**：`store.mjs` 区分 ok / missing / unreadable / corrupt 四态；`device-key.mjs` 读到不可读一律 502 并拒写，写前再守一次，避免另铸身份覆盖原文件。
+- **同作用域铸出第二把 installationId（R5，P0）**：`desktop_installation_conflict` 是账号级终态，一旦触发该账号 24 小时内不可用。现注册前先 adopt 同作用域已有身份，未注册时沿用旧 id，冲突按四分支处理而不是硬铸新钥。
+- **换 inference 钥后注册失败留脏公钥（R8，P1）**：盘上会留一把未登记的公钥且无法回滚。现保留 `previous*` 槽并提供 `restoreInferenceKey()`，失败即回滚。
+- **`autoSign:false` 把占位符当签名发出（R8，P1）**：`registration.mjs` 遇到 `"SIGNATURE_PENDING"` 直接抛 `TypeError`。
+- **device canonical 第 5 段可传错钥（R5，P1）**：加 `assertSessionKeyShape()`。
+- **私钥缓存永久驻留（R10，P2）**：`proof.mjs` 改 LRU 32。
+- **撤销一处误判**：`assertScopeNotForked` 按 publicKey 全量判身份，正常多账号场景大面积误报，已移除。
+
+### 修复（可观测痕迹）
+
+- **本机凭据解析失败把 token 原文写进错误消息（R10，P1）**：`local-import.mjs` 新增 `errorKindOf()`，只保留 `code`/`name`，消息改为「读取或解析失败（非法 JSON / 读取失败）」。
+- **`/oauth/token` 非 JSON 时错误串塞响应体前 200 字符（R10，P1）**：`oauth.mjs` 只报形状（`content-type` 截 60 字 + 字节数）。
+- **`/api/oauth/referrals/me` 白名单字段错层（R8，P1）**：实测字段在顶层，代码只读 `body.referral.*`，导致邀请资格整块静默失效。现两级都认。
+
+### 修复（宿主契约与语义）
+
+- **签到 `claimed` / `done` 语义（R6，P0）**：服务端「今日已签到」也回 200 且 `credit:0`，旧代码把这种情况也报 `claimed`。按 `HOOKS.md:122`（`claimed` = 刚签到成功、`done` = 今天已经签过了），滥用 `claimed` 会让宿主补一个假的领取时间戳、当天不再重试。现 `src/activity.mjs` 按 before/after 账单差 + 钱包差判定，`index.mjs` 的 `claimedFrom()` 无条件用 rewards 回填 `credit` / `streak`，**今日已领一律 `done`，金额与连续天数照常显示**。
+- **失败缓存节奏（R7，P2）**：`src/usage-cache.mjs` 成功缓存加 ±20% 抖动（只缩短不延长），避免多实例同一秒齐刷；失败缓存不抖动。
+- **到期窗口缺字段（R7，P2）**：`src/usage-windows.mjs` 上游没给 `nextExpiry` 时降级成「N 积分 30 天内到期」，不再挂空 `runsOutAt`。
+- **宿主头过滤扩展（P1）**：`HOST_HEADERS_TO_DROP` 13 → 21 项，并新增前缀丢弃 `x-stainless-` / `sec-` / `cf-` / `x-forwarded-` / `x-real-ip`。这是「扩黑名单」而非白名单——官方桥语义是删固定 8 头、其余透传，改成白名单会漏掉官方后来新加的头。
+
+### 工具与文档
+
+- `scripts/check-ua.mjs` 从「常量放行」升级为形状校验（`phanthy-code-cli/x.y.z`），UA 写错版本号会被门禁拦下；`tests/check-ua.test.mjs` 同步。
+- 11 个探针/运维脚本的 UA 改为从 `dataUserAgent()` 派生，不再各自写死版本。
+- 新增 `tests/chan-a-version.test.mjs` / `tests/chan-a-retry.test.mjs`（版本链 + 重试退避共 21 例）。
+- `PROTOCOL-INFERENCE.md` 补 §二之三「版本号从哪来」（302 / COS / PE 证据链、`PhanthyCode → PhanthyWork` 改名、为什么运行时不做远端探测），并修正 §9.6 待修项状态与签到 outcome 映射表。
+
 ## 1.0.4 — 2026-12-14
 
 修 1.0.3 引入的 `scripts/verify-release.mjs` 两处误判（发布门自身缺陷，不影响插件运行时）。

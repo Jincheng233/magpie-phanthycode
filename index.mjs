@@ -43,9 +43,9 @@ import { launchIsolatedLogin } from "./src/isolated-login.mjs"
 import { detectLocalLogin, readImportedAccess, summarizeDetection } from "./src/local-import.mjs"
 import {
   CODES,
-  OFFICIAL_APP_VERSION,
   OFFICIAL_CLIENT_SOURCE,
   OFFICIAL_INFERENCE_UA,
+  currentClientVersion,
   defaultDeviceHeader,
   isLoginBroken,
   readPrefix,
@@ -142,14 +142,29 @@ const RESUME_NOTE =
   "如果 40 秒后还在等，插件会在同一个独立窗口里多开一页「继续授权」：它会先自动试一次，" +
   "不成功就点页面上的按钮（只对刚登录的那个账号有效，换号请回 magpie 重新点「+」）。"
 
+// 官方桥的语义是「删掉固定的 8 个头，其余原样转发」（PROTOCOL-INFERENCE.md「官方转发三步」），
+// 所以这里不是白名单，而是「删掉官方一定不会带、或带上就等于自报非官方客户端」的那些：
+//   · 逐跳头 / fetch 自己管的长度类头
+//   · 认证类（插件要重新写）
+//   · 宿主内部头（另按 `x-magpie-` 前缀丢）
+//   · 证明头与会话头（插件要重新生成）
+//   · 浏览器特征头（官方是 Bun 编译的 CLI，不发 sec-* / accept-language）
+//   · 第三方 SDK 特征头 x-stainless-*：magpie 侧的 SDK 版本与官方打包进去的那份不同，
+//     带上等于在指纹里写「我不是那个二进制」；不带则完全中性，官方也可能不带。
 const HOST_HEADERS_TO_DROP = [
   "host",
   "connection",
   "content-length",
   "transfer-encoding",
+  "keep-alive",
+  "te",
+  "trailer",
+  "upgrade",
   "authorization",
   "x-api-key",
   "user-agent",
+  "accept-language",
+  "anthropic-dangerous-direct-browser-access",
   "x-phanthy-desktop-session",
   "x-phanthy-session",
   "x-phanthycode-session",
@@ -157,6 +172,20 @@ const HOST_HEADERS_TO_DROP = [
   "x-phanthy-proof-nonce",
   "x-phanthy-proof-timestamp",
 ]
+
+const HOST_HEADER_PREFIXES_TO_DROP = ["x-stainless-", "sec-", "cf-", "x-forwarded-", "x-real-ip"]
+
+/** 换票重试之间的退避：250ms → 500ms，再叠 0–125ms 抖动，避免所有请求踩同一个节奏 */
+const INFERENCE_RETRY_BASE_MS = 250
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)))
+}
+
+function inferenceRetryDelay(attempt) {
+  const base = INFERENCE_RETRY_BASE_MS * 2 ** Math.max(0, attempt)
+  return base + Math.floor(Math.random() * (INFERENCE_RETRY_BASE_MS / 2 + 1))
+}
 
 function bearerOf(auth) {
   return String(auth?.access || auth?.key || "").trim()
@@ -201,6 +230,7 @@ export const PhanthyCodeAuthPlugin = async (_ctx = {}, _options = {}) => {
 
   // 设备身份这次没准备成功的原因（按账号）；成功就清掉。
   const deviceFailures = new Map()
+  const MAX_DEVICE_FAILURES = 64
 
   const inviteStore = createInviteStore(PROVIDER)
 
@@ -214,6 +244,12 @@ let referralFetchedFor = ""
   const inviteHarvestLock = createRefreshLock({ replayMs: 0 })
 
   const referralStates = new Map()
+
+  // 403 `request_not_authorized` 的换票必须单飞 + 短回放：
+  // 官方桥对一次失败只换一次票；插件 1.0.4 之前是「每个失败的请求各自换票」——
+  // 一次额度抖动就能在几秒内打出十几个 `POST /api/oauth/activities/summary`，
+  // 这是最像脚本的流量形状，也是账号风险最高的一处。
+  const inferenceRenewLock = createRefreshLock({ replayMs: 3_000 })
 
   const inviteModeOn = () => {
     try {
@@ -239,7 +275,9 @@ let referralFetchedFor = ""
       provider: PROVIDER,
 
       icon: ICON,
-      maxConcurrency: 4,
+      // 官方桌面端对上游是串行对话；magpie 默认并发 4 会在一个账号上叠 4 条流，
+      // 属于上游看不到的异常并发。并发降 1 只影响「同时点多个模型」的体验，换来的是账号安全。
+      maxConcurrency: 1,
       refreshLead: REFRESH_LEAD_MS,
 
       options: [
@@ -638,7 +676,7 @@ let referralFetchedFor = ""
               "user-agent": OFFICIAL_INFERENCE_UA,
               "x-app": "cli",
               "x-phanthy-client-source": OFFICIAL_CLIENT_SOURCE,
-              "x-phanthy-client-version": OFFICIAL_APP_VERSION,
+              "x-phanthy-client-version": currentClientVersion(),
               "x-phanthy-cli-device": defaultDeviceHeader(),
             }
             for (const [key, value] of incoming) {
@@ -647,6 +685,9 @@ let referralFetchedFor = ""
               // 绝不能写进第三方上游日志。1.0.2：按前缀丢弃，避免新增宿主头时再次漏过。
               if (lower.startsWith("x-magpie-")) continue
               if (HOST_HEADERS_TO_DROP.includes(lower)) continue
+              // 1.0.5：SDK 特征头（x-stainless-*）与浏览器特征头（sec-*）按前缀丢，
+              // 这两类的具体成员随 SDK / 运行时版本变化，列举式名单永远追不上。
+              if (HOST_HEADER_PREFIXES_TO_DROP.some((prefix) => lower.startsWith(prefix))) continue
               headers[lower] = value
             }
 
@@ -735,11 +776,16 @@ let referralFetchedFor = ""
               const peek = await readPrefix(res.clone(), 65_536)
               if (!/request_not_authorized/.test(peek)) break
 
-              const renewed = await refreshInferenceToken({
-                account,
-                auth: fresh,
-                fetchImpl,
-              })
+              // 1.0.5：先退避 + 抖动，再**单飞**换票 —— 并发失败共用同一张新票（3 秒内直接回放）。
+              await sleep(inferenceRetryDelay(attempt))
+              if (callerSignal?.aborted) break
+              const renewed = await inferenceRenewLock.run(`${PROVIDER}\n${account}`, () =>
+                refreshInferenceToken({
+                  account,
+                  auth: fresh,
+                  fetchImpl,
+                }),
+              )
               const nextToken = String(renewed?.inferenceToken ?? "").trim()
               if (!nextToken || nextToken === currentToken) break
               currentToken = nextToken
@@ -872,7 +918,9 @@ let referralFetchedFor = ""
             }
             activityCache.clear?.()
             return {
-              outcome: "claimed",
+              // 透传 `daily.claim()` 判出来的结果：上游「今日已签到」必须是 `done`，
+              // 否则宿主每天都补一次时间戳并亮金额（R6）。
+              outcome: result.outcome,
               ...(Number.isFinite(credit) && credit > 0 ? { credit } : {}),
               ...(Number.isFinite(streak) && streak > 1 ? { streak } : {}),
               message: result.outcome === "claimed" ? result.message || "今日签到完成" : "今日已签到",
@@ -948,7 +996,9 @@ let referralFetchedFor = ""
     const scope = String(accountScope ?? "").trim()
     if (!uidValue || !scope) return null
     try {
-      let { record } = ensureInstallation({ account: uidValue })
+      // 必须把 scope 传进去：refresh token 轮换后 uid 会变，不传 scope 就跳过「按作用域认领既有身份」，
+      // 在同一账号下铸出第二把 installationId，第二次注册直接撞 desktop_installation_conflict（账号级终态）。
+      let { record } = ensureInstallation({ account: uidValue, accountScope: scope })
       if (!record.accountScope) record = saveInstallation(uidValue, { ...record, accountScope: scope })
       return record
     } catch {
@@ -971,6 +1021,11 @@ let referralFetchedFor = ""
       deviceFailures.delete(account)
       return record
     } catch (error) {
+      // 失败原因只用来在卡片上给一行解释，不必无限累积（多账号长跑会一直涨）。
+      if (!deviceFailures.has(account) && deviceFailures.size >= MAX_DEVICE_FAILURES) {
+        const oldest = deviceFailures.keys().next().value
+        if (oldest !== undefined) deviceFailures.delete(oldest)
+      }
       deviceFailures.set(account, String(error?.message ?? error))
       return null
     }
@@ -1000,13 +1055,16 @@ let referralFetchedFor = ""
     })
   }
 
-  function claimedFrom(rewards, message) {
+  // 走到这里说明「今天已经领过了」——宿主契约里这必须是 `done`，不是 `claimed`：
+  // `claimed` 只表示「本次新领到」，宿主会补时间戳并亮绿灯金额；把已领报成新领，
+  // 面板上就会出现「每天第一次点签到都显示刚领到 N 积分」的假象（R6）。
+  function claimedFrom(rewards, message, outcome = "done") {
     const reward = dailyLoginReward(rewards)
     if (!reward) return null
     const credit = Number(reward.points ?? reward.credit ?? 0)
     const streak = dailyLoginStreak(rewards)
     return {
-      outcome: "claimed",
+      outcome,
       ...(Number.isFinite(credit) && credit > 0 ? { credit } : {}),
       ...(Number.isFinite(streak) && streak > 1 ? { streak } : {}),
       message,

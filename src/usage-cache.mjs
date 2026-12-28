@@ -1,9 +1,19 @@
 const DEFAULT_TTL_MS = 60_000
 const DEFAULT_FAIL_TTL_MS = 5_000
+// R7：缓存过期时刻若永远精确等于 ttlMs，额度 / 钱包 / 套餐 / 今日活动几个缓存会在同一个整秒
+// 齐刷刷一起重拉，服务端看到的是一台机械钟，和真人打开面板的节奏完全不同。抖动只向下取整
+// （effective ∈ [(1-jitter)·ttl, ttl]），任何情况下都不延长数据新鲜期，最坏只是早一点重拉。
+const DEFAULT_JITTER = 0.2
 
 function assertNonNegative(name, value) {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
     throw new TypeError(`createUsageCache: ${name} 必须是非负有限数字，收到 ${value}`)
+  }
+}
+
+function assertJitter(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new TypeError(`createUsageCache: jitter 必须是 0 到 1 之间的有限数字，收到 ${value}`)
   }
 }
 
@@ -16,15 +26,28 @@ function assertKey(key) {
 export function createUsageCache({
   ttlMs = DEFAULT_TTL_MS,
   failTtlMs = DEFAULT_FAIL_TTL_MS,
+  jitter = DEFAULT_JITTER,
+  random = Math.random,
   now = Date.now,
 } = {}) {
   assertNonNegative("ttlMs", ttlMs)
   assertNonNegative("failTtlMs", failTtlMs)
+  assertJitter(jitter)
+  if (typeof random !== "function") throw new TypeError("createUsageCache: random 必须是函数")
   if (typeof now !== "function") throw new TypeError("createUsageCache: now 必须是函数")
 
   const entries = new Map()
   const failures = new Map()
   const inflight = new Map()
+
+  // 只缩短、不延长：random() 归零时精确等于 ttlMs（ttlMs:0 仍是「每次都重算」）。
+  // 失败窗口（failTtlMs）不抖动 —— 它本来就短，缩短只会让坏网关被锤得更频繁。
+  function freshFor(ttl) {
+    if (!(ttl > 0) || jitter === 0) return ttl
+    const r = Number(random())
+    const unit = Number.isFinite(r) ? Math.min(1, Math.max(0, r)) : 0
+    return Math.floor(ttl * (1 - jitter * unit))
+  }
 
   function sweep() {
     const at = now()
@@ -53,7 +76,7 @@ export function createUsageCache({
       .then(
         (value) => {
           failures.delete(key)
-          entries.set(key, { ok: true, value, expiresAt: now() + ttlMs })
+          entries.set(key, { ok: true, value, expiresAt: now() + freshFor(ttlMs) })
           return value
         },
         (error) => {

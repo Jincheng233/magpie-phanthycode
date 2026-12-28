@@ -194,22 +194,55 @@ export function createDailyActivity({
       if (verdict.outcome === "signIn") return verdict
       if (verdict.outcome !== "claimed") return { ...verdict, dayKey }
 
-      const after = await status(auth, installation)
+      // R6：上游若在 claim 响应里直接回带 rewards 信封，就把它当 after，省掉一次 GET（三连请求 → 两连）。
+      // 只有真带内容（账单 / 钱包 / 服务端日）才算信封；{}、{ok:true} 这类空壳仍要回读一次，
+      // 否则刚领到的积分会被算成 0。
+      const claimedRewards = readRewards(res.body)
+      const claimedUsable =
+        Array.isArray(claimedRewards.bills) ||
+        claimedRewards.availablePoints !== null ||
+        claimedRewards.totalPoints !== null ||
+        claimedRewards.balancePoints !== null ||
+        claimedRewards.serverDate !== ""
+      const after = claimedUsable
+        ? { outcome: "ok", rewards: claimedRewards, status: Number(res.status) }
+        : await status(auth, installation)
       const beforeBills = before?.rewards?.bills ?? null
       const afterBills = after?.rewards?.bills ?? null
+      const walletDelta =
+        Number.isFinite(after?.rewards?.availablePoints) && Number.isFinite(before?.rewards?.availablePoints)
+          ? Math.max(0, after.rewards.availablePoints - before.rewards.availablePoints)
+          : null
+      let outcome = "claimed"
       let credit = 0
       let message = ""
+      let names = null
       if (afterBills && beforeBills) {
+        // 两张账单都在场才算「可核对」的证据：此时以差集为准 —— 有新增记 claimed，无新增记 done。
+        // 否则宿主会把「今日已签到」一直显示成刚领到（§9.5② 的 credit=0 就是这种），或者反过来
+        // 把没到账记成到账。没有账单证据时绝不降级：上游 200 就是本次调用成功。
         const diff = reconcileCheckin({ before: beforeBills, after: afterBills, pointsOf: (b) => b?.points ?? b?.amount })
-        credit = diff.credit
-        message = diff.message
-      } else if (Number.isFinite(after?.rewards?.availablePoints) && Number.isFinite(before?.rewards?.availablePoints)) {
-        credit = Math.max(0, after.rewards.availablePoints - before.rewards.availablePoints)
+        credit = Number.isFinite(diff.credit) ? diff.credit : 0
+        message = String(diff.message ?? "")
+        names = diff.names ?? null
+        if (credit <= 0) {
+          // 账单没新增但钱包涨了 ⇒ 奖励确实到账（只是没走 daily_login 账单流），不能降级成 done。
+          if (walletDelta > 0) {
+            credit = walletDelta
+            message = `今日签到 +${credit}`
+            names = null
+          } else if (diff.outcome === "done") {
+            outcome = "done"
+          }
+        }
+      } else if (walletDelta !== null) {
+        credit = walletDelta
         message = credit > 0 ? `今日签到 +${credit}` : "已领取"
       } else {
+        // 既没有可比对的账单、也没有可比对的余额 ⇒ 没有证据说明这次没领到，保持 claimed。
         message = "已领取（上游未给可核对的账单）"
       }
-      return { outcome: "claimed", dayKey, credit, message, status: verdict.status }
+      return { outcome, dayKey, credit, message, status: verdict.status, ...(names ? { names } : {}) }
     })
   }
 

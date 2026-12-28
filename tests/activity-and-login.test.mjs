@@ -183,7 +183,7 @@ test("粘贴令牌：乱输入 → failed，且给出下一步（不抛异常到
   assert.match(result.error, /不像令牌/)
 })
 
-test("签到：今日已领过时回读金额与连续天数，不换成 done（宿主看不到日期）", async () => {
+test("签到：今日已领过时报 done（契约语义），仍回读金额与连续天数", async () => {
   const account = "acct-checkin-today"
   readyInstallation(account)
   const { fetchImpl } = server({
@@ -194,7 +194,9 @@ test("签到：今日已领过时回读金额与连续天数，不换成 done（
   const result = await plugin.auth.checkin(async () => ({ type: "oauth", access: "access-checkin", uid: account }), {
     id: "phanthycode",
   })
-  assert.equal(result.outcome, "claimed")
+  // HOOKS.md：claimed = 刚签到成功；done = 今天已经签过了。把已领报成 claimed 会让宿主
+  // 每天都补一次 claimed 时间戳并亮出金额，面板上等于「每天第一次看都刚领到」。
+  assert.equal(result.outcome, "done")
   assert.equal(result.credit, 300)
   assert.equal(result.streak, undefined, "只有一天账单时不给连续天数")
   assert.match(result.message, /今日已签到/)
@@ -215,7 +217,7 @@ test("签到：设备绑定冲突（409）落在「不可用且不影响模型�
   assert.ok(result.message.length > 0)
 })
 
-test("签到：领到就去重（同一天第二次走 claimed 而不是再发一次 POST）", async () => {
+test("签到：领到就去重（同一天第二次报 done，且不再发一次 POST）", async () => {
   const account = "acct-checkin-claim"
   readyInstallation(account)
   let claimed = false
@@ -234,7 +236,7 @@ test("签到：领到就去重（同一天第二次走 claimed 而不是再发�
   assert.equal(hits(DAILY_CLAIM_PATH), 1)
 
   const second = await plugin.auth.checkin(getAuth, { id: "phanthycode" })
-  assert.equal(second.outcome, "claimed")
+  assert.equal(second.outcome, "done")
   assert.match(second.message, /今日已签到/)
   assert.equal(hits(DAILY_CLAIM_PATH), 1, "已经领到就不该再 POST 一次")
 })

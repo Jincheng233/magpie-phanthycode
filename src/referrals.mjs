@@ -94,11 +94,40 @@ export function trustedShareUrl(code, shareUrl = "") {
   return derived
 }
 
+// §16.5 的字段白名单是顶层字段名，没写死是否再包一层 referral：两种层级都认，
+// 否则真实上游若直接给顶层字段，eligible_to_invite 读不到会被判成「不具备资格」而静默不取码。
+const REFERRAL_ME_KEYS = [
+  "program_status",
+  "eligible_to_invite",
+  "eligibility_reason",
+  "reward_points",
+  "reward_tiers",
+  "tier_granted_count",
+  "tier_allocated_count",
+  "next_reward_points",
+  "daily_limit",
+  "total_limit",
+  "remaining_slots",
+]
+
+function hasOwn(value, key) {
+  return Boolean(value) && Object.prototype.hasOwnProperty.call(value, key)
+}
+
+// 嵌套里带了白名单字段就用嵌套（既有形状），否则退到顶层；都没有时保持空对象语义
+function referralFieldsOf(value) {
+  const nested =
+    value.referral && typeof value.referral === "object" && !Array.isArray(value.referral) ? value.referral : null
+  if (nested && REFERRAL_ME_KEYS.some((key) => hasOwn(nested, key))) return nested
+  if (REFERRAL_ME_KEYS.some((key) => hasOwn(value, key))) return value
+  return nested ?? {}
+}
+
 export function readReferralMe(body) {
   const value = body && typeof body === "object" && !Array.isArray(body) ? body : {}
-  const referral = value.referral && typeof value.referral === "object" ? value.referral : {}
+  const referral = referralFieldsOf(value)
   return {
-    schemaVersion: numOf(value.schema_version),
+    schemaVersion: numOf(value.schema_version ?? referral.schema_version),
     programStatus: textOf(referral.program_status),
     eligible: referral.eligible_to_invite === true,
     eligibilityReason:

@@ -338,7 +338,7 @@ test("checkin 真领取成功 → outcome=claimed（不是 done），并带回 c
   assert.equal(hits(DAILY_CLAIM_PATH), 1)
 })
 
-test("checkin 今天已领（上游 409）→ outcome=claimed（不是 done，否则卡片永远是黄灯）", async () => {
+test("checkin 今天已领（上游 409）→ outcome=done（幂等终态，不重复记 claimed 时间戳）", async () => {
   readyInstallation("acct-already")
   const { fetchImpl } = counter((url) => {
     if (url.includes(DAILY_CLAIM_PATH)) {
@@ -350,6 +350,8 @@ test("checkin 今天已领（上游 409）→ outcome=claimed（不是 done，�
   const getAuth = async () => ({ type: "oauth", access: "access-already", uid: "acct-already" })
 
   const result = await plugin.auth.checkin(getAuth, { id: "phanthycode" })
-  assert.equal(result.outcome, "claimed", "409 也要报 claimed，否则卡片黄灯")
-  assert.notEqual(result.outcome, "done", "done 没有 claimed 时间戳，卡片渲染不成绿灯")
+  // 上游 409 already_claimed 是幂等终态：HOOKS.md 里 claimed 专指「本次刚领到」，
+  // 已领必须报 done；报 claimed 会让宿主每天补一次领取时间戳（R6）。
+  assert.equal(result.outcome, "done")
+  assert.match(String(result.message), /已签到/)
 })

@@ -1,8 +1,9 @@
+import { dataUserAgent } from "../src/client-version.mjs"
 import { readImportedAccess } from "../src/local-import.mjs"
 import { fingerprint } from "../src/credential.mjs"
 
 const BASE = "https://code.phanthy.com"
-const UA = "phanthy-code-cli/2.51.0"
+const UA = dataUserAgent()
 const MODEL = process.argv[2] ?? "Phanthy-fast"
 
 const { access } = readImportedAccess()

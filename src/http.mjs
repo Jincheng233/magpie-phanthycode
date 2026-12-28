@@ -1,6 +1,7 @@
 import os from "node:os"
 
 import { isAccountDisabled, isModelUnserved } from "./status.mjs"
+import { BASE_CLIENT_VERSION, dataUserAgent, resolveClientVersion } from "./client-version.mjs"
 
 export const CODES = Object.freeze({
   signInRequired: "sign_in_required",
@@ -23,7 +24,22 @@ export const CODES = Object.freeze({
 
 export const CODE_VALUES = Object.freeze(Object.values(CODES))
 
-export const OFFICIAL_DATA_UA = "phanthy-code-cli/2.51.0"
+/**
+ * 客户端版本：环境变量 → 本机官方客户端 PE 资源 → 内置基线（实测值，见 client-version.mjs）。
+ * 模块加载时解析一次；进程内不变（改环境变量需重载插件）。
+ */
+const RESOLVED_CLIENT_VERSION = resolveClientVersion()
+
+/** 当前生效的官方客户端版本，例："2.56.3" */
+export const OFFICIAL_APP_VERSION = RESOLVED_CLIENT_VERSION.version
+
+/** 版本来源："env" | "local" | "base"，出错时用来判断是不是被人为钉住了 */
+export const OFFICIAL_APP_VERSION_SOURCE = RESOLVED_CLIENT_VERSION.source
+
+/** 内置基线（离线可用值），与 OFFICIAL_APP_VERSION 分开导出，日志里能一眼看出是不是回落到基线 */
+export const OFFICIAL_BASE_VERSION = BASE_CLIENT_VERSION
+
+export const OFFICIAL_DATA_UA = dataUserAgent(OFFICIAL_APP_VERSION)
 
 export const OFFICIAL_INFERENCE_UA = "claude-cli/2.1.92 (external, cli)"
 
@@ -31,40 +47,88 @@ export const OFFICIAL_UA = OFFICIAL_DATA_UA
 
 export const OFFICIAL_CLIENT_SOURCE = "desktop"
 
-export const OFFICIAL_APP_VERSION = "2.51.0"
+/** 数据面 / 注册 / 换票要发的客户端版本（供 registration 等模块调用，避免各自硬编码） */
+export function currentClientVersion() {
+  return OFFICIAL_APP_VERSION
+}
+
+const MAX_IP_CANDIDATES = 4
+
+function isUsableIpv4(address) {
+  const text = String(address ?? "").trim()
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(text)) return false
+  if (text.startsWith("127.")) return false
+  if (text.startsWith("169.254.")) return false
+  if (text.startsWith("0.")) return false
+  return text !== "255.255.255.255"
+}
+
+/**
+ * x-phanthy-cli-device 里的 ipCandidates。
+ *
+ * 官方客户端报的是本机 IPv4 列表；插件曾经把回环 / APIPA(169.254) 也带上，
+ * 服务端看到「桌面端 + 只有 127.0.0.1」等于自报「这是个没联网的脚本」。
+ * 这里只保留真实网卡的 IPv4，去重后按网卡顺序取前 4 个（不用 Set 排序，保持稳定）。
+ */
+export function deviceIpCandidates(interfaces = os.networkInterfaces()) {
+  const out = []
+  try {
+    for (const rows of Object.values(interfaces ?? {})) {
+      for (const row of rows ?? []) {
+        // Node 18+ 是字符串 "IPv4"，更早是数字 4，两种都认
+        const family = row?.family
+        if (family !== "IPv4" && family !== 4 && family !== "4") continue
+        if (row?.internal === true) continue
+        const address = String(row?.address ?? "").trim()
+        if (!isUsableIpv4(address)) continue
+        if (out.includes(address)) continue
+        out.push(address)
+        if (out.length >= MAX_IP_CANDIDATES) return out
+      }
+    }
+  } catch {
+  }
+  return out
+}
 
 export function officialDeviceHeader({
   platform = process.platform,
   arch = process.arch,
   release = os.release(),
   interfaces = os.networkInterfaces(),
+  clientVersion = OFFICIAL_APP_VERSION,
 } = {}) {
-  let ipCandidates = []
-  try {
-    ipCandidates = Object.values(interfaces ?? {})
-      .flatMap((rows) => rows ?? [])
-      .filter((row) => row?.family === "IPv4")
-      .map((row) => row.address)
-  } catch {
-  }
   return Buffer.from(
     JSON.stringify({
       version: 1,
       platform: String(platform ?? ""),
       arch: String(arch ?? ""),
       osRelease: String(release ?? ""),
-      cliVersion: OFFICIAL_APP_VERSION,
-      ipCandidates,
+      cliVersion: String(clientVersion ?? ""),
+      ipCandidates: deviceIpCandidates(interfaces),
     }),
     "utf8",
   ).toString("base64url")
 }
 
-let cachedDeviceHeader
+// 设备头带的是「这台机器的网卡与版本」，官方客户端也是启动时生成一次。
+// 但换成 VPN / 改出口后 IP 会变，长期不刷新就会出现「报的 IP 与实际出口不符」这种
+// 最容易被风控记账的矛盾，所以这里做短 TTL 缓存（60s）而不是进程级永久缓存。
+const DEVICE_HEADER_TTL_MS = 60_000
+let deviceHeaderCache = { at: 0, header: "" }
 
-export function defaultDeviceHeader() {
-  cachedDeviceHeader ??= officialDeviceHeader()
-  return cachedDeviceHeader
+export function defaultDeviceHeader({ now = Date.now } = {}) {
+  const current = Number(now())
+  if (deviceHeaderCache.header && current - deviceHeaderCache.at < DEVICE_HEADER_TTL_MS) {
+    return deviceHeaderCache.header
+  }
+  deviceHeaderCache = { at: current, header: officialDeviceHeader() }
+  return deviceHeaderCache.header
+}
+
+/** 测试用：清掉设备头缓存 */
+export function resetDeviceHeaderCache() {
+  deviceHeaderCache = { at: 0, header: "" }
 }
 
 export function baseHeaders(extra = {}) {

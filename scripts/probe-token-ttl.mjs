@@ -1,3 +1,4 @@
+import { dataUserAgent } from "../src/client-version.mjs"
 import { readFileSync } from "node:fs"
 
 import { CLIENT_ID, TOKEN_PATH } from "../src/oauth.mjs"
@@ -29,7 +30,7 @@ const res = await fetch(`${BASE}${TOKEN_PATH}`, {
   headers: {
     "content-type": "application/x-www-form-urlencoded",
     accept: "application/json",
-    "user-agent": "phanthy-code-cli/2.51.0",
+    "user-agent": dataUserAgent(),
   },
   body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refresh, client_id: CLIENT_ID }),
 })

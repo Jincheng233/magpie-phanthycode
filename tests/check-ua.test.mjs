@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { CHROME_UA, OFFICIAL_UA_ALLOWLIST, scanUserAgents } from "../scripts/check-ua.mjs"
+import { CHROME_UA, OFFICIAL_UA_ALLOWLIST, OFFICIAL_UA_PATTERNS, scanUserAgents } from "../scripts/check-ua.mjs"
 
 function fixture(files) {
   const dir = mkdtempSync(join(tmpdir(), "check-ua-"))
@@ -56,13 +56,18 @@ test("运行时默认 UA（node / 非官方 Bun 版本）判违规", () => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-test("实测的官方 UA 放行（数据面 / 推理面 / 旧注册值）", () => {
+test("实测的官方 UA 放行（数据面 / 推理面 / 旧注册值），数据面按版本形状放行", () => {
   assert.equal(OFFICIAL_UA_ALLOWLIST.has("phanthy-code-cli/2.51.0"), true)
   assert.equal(OFFICIAL_UA_ALLOWLIST.has("claude-cli/2.1.92 (external, cli)"), true)
   assert.equal(OFFICIAL_UA_ALLOWLIST.has("Bun/1.3.14"), true, "2.48.0 注册路径的旧值保留")
+  // 1.0.5：官方版本会继续前进（实测 2.56.3），字面量不再唯一判据，形状放行
+  assert.equal(OFFICIAL_UA_PATTERNS.some((re) => re.test("phanthy-code-cli/2.56.3")), true)
+  assert.equal(OFFICIAL_UA_PATTERNS.some((re) => re.test("phanthy-code-cli/9.999.1")), true)
+  assert.equal(OFFICIAL_UA_PATTERNS.some((re) => re.test("magpie-phanthycode/1.0.5")), false)
+  assert.equal(OFFICIAL_UA_PATTERNS.some((re) => re.test("phanthy-code-cli/2.56")), false)
   const dir = fixture({
-    "src/http.mjs": `export const OFFICIAL_UA = "phanthy-code-cli/2.51.0"\nconst h = { "user-agent": OFFICIAL_UA }\n`,
-    "src/api.mjs": `export const h = { "user-agent": "phanthy-code-cli/2.51.0" }\n`,
+    "src/http.mjs": `export const OFFICIAL_UA = "phanthy-code-cli/2.56.3"\nconst h = { "user-agent": OFFICIAL_UA }\n`,
+    "src/api.mjs": `export const h = { "user-agent": "phanthy-code-cli/2.56.3" }\n`,
     "src/inference.mjs": `export const h = { "user-agent": "claude-cli/2.1.92 (external, cli)" }\n`,
   })
   assert.deepEqual(failsOf(dir), [])

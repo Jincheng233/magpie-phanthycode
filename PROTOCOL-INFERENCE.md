@@ -5,7 +5,9 @@
 > 对应实现：`fetch` 桥 `bd3`、证明头 `rw8`、令牌校验 `lw8`。
 > 首次写成：2026-11-09。**2026-11-12 按桌面端 2.51.0 复核：canonical 仍是 12 段，
 > 新增 `x-app` / `x-phanthy-client-source` / `x-phanthy-client-version` /
-> `x-phanthy-cli-device` 四个头（见 §二之二）。** 凡本文件与代码冲突，以本文件列出的
+> `x-phanthy-cli-device` 四个头（见 §二之二）。2026-12-28 按桌面端 **2.56.3** 再复核：
+> canonical 12 段、转发头清单、四个证明头全部不变，只是版本号取值要跟着客户端走
+> （见 §二之三）。** 凡本文件与代码冲突，以本文件列出的
 > 二进制证据为准，并同步修代码。
 
 ---
@@ -64,28 +66,28 @@ Object.assign(headers, rw8(method, pathname, rawBody, headers))
 
 **要点**：证明头由桥**重新生成**，客户端自己带的一律删掉再覆盖。
 
-### 二之二 · 来源 / 客户端版本 / 设备指纹（2.51.0 新增）
+### 二之二 · 来源 / 客户端版本 / 设备指纹（2.51.0 引入，2.56.3 实测同构）
 
-官方桌面端 2.51.0 的 sidecar 在转发到云端时**固定带**：
+官方桌面端（2026-12-28 实测版本 2.56.3）的 sidecar 在转发到云端时**固定带**：
 
 ```js
 {
   "User-Agent": "claude-cli/2.1.92 (external, cli)",  // sidecar Anthropic client jR()
   "x-app": "cli",
   "x-phanthy-client-source": "desktop",       // Yg3(): 桌面端 = "desktop"，否则 "cli"
-  "x-phanthy-client-version": "2.51.0",       // PHANTHY_CODE_CLIENT_VERSION = APP_VERSION
+  "x-phanthy-client-version": "2.56.3",       // PHANTHY_CODE_CLIENT_VERSION = APP_VERSION
   "x-phanthy-cli-device": base64url(JSON.stringify({
     version: 1,
     platform: process.platform,               // "win32"
     arch: process.arch,                       // "x64"
     osRelease: os.release(),                  // "10.0.26300"
-    cliVersion: "2.51.0",
+    cliVersion: "2.56.3",
     ipCandidates: [IPv4 地址…],               // 本机网卡候选
   })),
 }
 ```
 
-数据面 / 注册 / 换票的 UA 是另一条：`phanthy-code-cli/2.51.0`（sidecar `FtK`）。
+数据面 / 注册 / 换票的 UA 是另一条：`phanthy-code-cli/2.56.3`（sidecar `FtK`）。
 两条不要混用；`src/http.mjs` 的 `OFFICIAL_DATA_UA` / `OFFICIAL_INFERENCE_UA` 分别对应。
 
 服务端「用量」页的两列 **来源 / OS** 就由 `x-phanthy-client-source` 和
@@ -96,6 +98,39 @@ OS 为空、版本还是 2.48.0」的异常组合，风控会把账号记账（2
 
 ⚠ 设备指纹只含平台 / 架构 / 系统版本 / 本机 IPv4 候选，**不含任何对话内容**；
 与官方客户端采集的字段完全一致。
+
+### 二之三 · 版本号从哪来（2.56.3 实测，插件 1.0.5 落地）
+
+**官方版本号会随桌面端更新漂移，写死在代码里必然过期。** 2026-12-28 实测：
+
+| 项 | 实测值 |
+|---|---|
+| 下载跳转 | `GET /api/download/client?edition=work&platform=windows&version=latest` → **302** |
+| 对象 | COS `releases/work/latest/PhanthyWork-windows-x64.exe`（`Content-Length: 93008736`，`Last-Modified: Fri, 25 Dec 2026 11:32:56 GMT`） |
+| PE 版本资源 | `FileVersion=2.56.3`、`ProductVersion=2.56.3`、`FileDescription=PhanthyWork`、`ProductName=PhanthyWork` |
+
+⚠ **命名改了，版本号没改**：下载页文案仍写 `PhanthyCode-…`，但 COS 对象名与 PE 的
+`ProductName` 都是 `PhanthyWork`，与注册 body 的 `edition("phanthy_work")` 一致 ——
+桌面端已改名，用户可见的「来源」列仍是 desktop。
+
+插件取版本的四级链（`src/client-version.mjs`）：
+
+1. `PHANTHY_CLIENT_VERSION` 环境变量（运维逃生口，改了立即生效）；
+2. 本机官方客户端 PE 的 `FileVersion` 自解析（`%LOCALAPPDATA%\Programs\PhanthyWork\PhanthyWork.exe`，
+   5 分钟 TTL，`PHANTHY_DISABLE_LOCAL_PROBE=1` 关闭）；macOS 读 `Info.plist` 的
+   `CFBundleShortVersionString`；
+3. 远端协商 —— **只在运维脚本里**（`scripts/probe-client-version.mjs`），运行时永不调用；
+4. 基线 `2.56.3`（`BASE_PROBED_AT = "2026-12-28"`）。
+
+**为什么运行时不做远端版本探测**：官方 sidecar 只发数据面/推理面请求，不会去查自己的
+下载页。插件多发一条 `GET /api/download/client` 就是官方不会产生的出站行为，等于自报
+「我不是官方客户端」，反而更容易被识别。所以远端探测只留在 CI / 运维脚本里跑，
+结果以「人工改基线」的方式进代码。
+
+`OFFICIAL_APP_VERSION_SOURCE` 三个取值对应上面三级：`env` / `local` / `base`。
+三处版本必须同源：`x-phanthy-client-version`、`x-phanthy-cli-device.cliVersion`、
+数据面 UA `phanthy-code-cli/<version>`；推理面 UA `claude-cli/2.1.92 (external, cli)`
+是 Anthropic client 自己的版本，**与客户端版本无关，不要改**。
 
 ---
 
@@ -275,7 +310,7 @@ node scripts/probe-e2e.mjs
 | # | 问题 | 结论 | 证据 |
 |---|---|---|---|
 | ① | 从本机导入是否不再弹输入框 | **通过** | `auth.methods[1] = { type:"api", label:"从本机导入 PhanthyCode 登录", keyless:true }`，`"placeholder" in m === false` |
-| ② | 每日签到返回什么 | **通过（但语义应是 done）** | `{ "outcome": "claimed", "message": "今日已签到" }` —— 不是 `failed`，判据满足；但服务端 200 + 文案「今日已签到」+ 本次 `credit=0`，按 HOOKS 二应为 `done`（见 §9.6 待修项） |
+| ② | 每日签到返回什么 | **通过（1.0.5 已按 HOOKS 修正语义）** | 服务端 200 + 文案「今日已签到」+ 本次 `credit=0` 时，插件现在返回 `{ "outcome": "done", "credit": …, "streak": … }`（金额仍由 rewards 回读填充）；只有本次真的新增了 `daily_login` 奖励才报 `claimed`（见 §9.6） |
 | ③ | 用量面板 | **通过** | `windows` = 5 条：`5 小时` / `7 天` / `套餐额度` / `积分` / `套餐`；`used` 为有限数字（0 / 0.04）；`resetsAt`、`until` 均为 ISO（`2026-12-08T12:34:16.243Z`）；`plan="体验版"` |
 | ④ | 模型条数 + 真实推理 | **通过** | 目录 **13 条**（`deepseek-v4.1-flash-1017`、`glm-5.2`、`glm-5.3`、`glm-5.3-flash`、`kimi-k2.7-code`、`kimi-k3`、`Phana-5.5o`、`Phana-5.5s`、`Phano-6.1s`、`Phano-6a`、`Phanthy-fast`、`Phanthy-pro`、`Phanthy-ultra`）；`POST /v1/messages` → **HTTP 200**，`content[0].type="thinking"` 有正文，`usage.output_tokens=32`（`stop_reason=max_tokens`） |
 
@@ -289,13 +324,15 @@ node scripts/probe-endpoints.mjs all
 
 ### 9.6 待修项（真机四问暴露）
 
-1. **签到 `claimed` / `done` 判定**：`src/activity.mjs` 的 `claim()` 只要 POST 回 200/201 就返回
-   `claimed`，即使 `reconcileCheckin` 的差集是 0、上游文案是「今日已签到」。应按「本次是否真的
-   新增了 `daily_login` 奖励」判 `done`（与 `dailyLoginGranted` 的口径一致），否则用户看到
-   `claimed` 但积分没变。
-2. **静态兜底模型 id 大小写**：静态表是 `phanthy-fast`（小写，`src/context.mjs`），真实目录是
-   `Phanthy-fast`（大写）。未登录时选的模型在登录后 id 对不上，需要在静态表或目录映射里统一
-   （目录侧只按上游 id 输出，见 `src/catalog.mjs` 的 `catalogEntries`）。
+1. **签到 `claimed` / `done` 判定 —— 已修（1.0.5）**。原 `claim()` 只要 POST 回 200/201 就返回
+   `claimed`，即使 `reconcileCheckin` 的差集是 0、上游文案是「今日已签到」。现在按「本次是否真的
+   新增了 `daily_login` 奖励」（before/after 账单差 + 钱包差）判：有新增 → `claimed`，
+   无新增 → `done`。判定层在 `src/activity.mjs`，透传层在 `index.mjs` 的 `claimedFrom()`，
+   两处都保证 `credit` / `streak` 来自 rewards 回读，`done` 不会丢金额。
+   契约依据：`HOOKS.md:122` `"claimed" // 刚签到成功` / `"done" // 今天已经签过了`。
+2. **静态兜底模型 id 大小写 —— 已核实无需修改（1.0.5 复核）**。`src/context.mjs` 的静态表用的
+   就是 `Phanthy-fast` 等正确大小写（14 条里 `Phana-5.2f` / `Phano-6.1s` 也在），
+   §9.5 ④ 的 13 条真实 id 全在其中；原判断基于读错文件，撤销。
 
 ### 9.7 抓包现场清理（已完成）
 
@@ -380,7 +417,7 @@ v1 请求头集合：`x-desktop-installation-id`、`x-desktop-timestamp`、
   "public_key": "<identity SPKI/base64url>",
   "edition": "phanthy_work",
   "platform": "windows|macos|linux",
-  "version": "2.51.0",
+  "version": "2.56.3",
   "device_public_key": "<device SPKI/base64url>",
   "device_signature": "<device canonical 的签名>",
   "inference_public_key": "<inference SPKI/base64url>"
@@ -447,11 +484,12 @@ user:mcp_servers user:file_upload
 幂等键 `daily:<installationId>:<dayKey>`。`dayKey` 优先用服务端
 `daily.server_date`（`YYYY-MM-DD`），取不到才用本地 UTC+8 日键。
 
-领取结果映射（只看状态码与上游 code，不读文案）：
+领取结果映射（先看状态码，再按「本次是否真的到账」分流；不读文案）：
 
 | 上游 | 结果 |
 |---|---|
-| 200 / 201 | `claimed` |
+| 200 / 201 且本次账单/钱包确有新增 | `claimed` |
+| 200 / 201 但差集为 0（今天已领过） | `done`（`credit` / `streak` 由 rewards 回读） |
 | 409 | `done`（今天已领） |
 | 401 | 登录失效 |
 | 402 | 额度不足 |
@@ -653,8 +691,10 @@ HTTP-date；缺省退避 5s → 20s → 20s，全部钳制在 1–60 秒。
 - provider 级开关写在 `auth.options[]`，`placement: "top"` 让新宿主画在账号区；
   旧宿主忽略该字段。开关必须每次请求现读，宿主不会重跑工厂。
 - 401 停用整个账号；404 只搁置这个模型；其它状态透传。
-- 签到 `outcome`：`claimed` 表示本次新领到（宿主补时间戳），`done` 表示今天已领过；
-  只有 `claimed` 能显示绿灯金额。
+- 签到 `outcome`：`claimed` = 本次新领到（宿主补领取时间戳），`done` = 今天已经领过。
+  `done` 同样带 `credit` / `streak`（`claimedFrom()` 无条件按 rewards 回填），
+  所以「今日已领」在卡片上照样显示金额与连续天数 —— 绿灯不靠 `claimed` 这个字符串。
+  反过来滥用 `claimed`（把今天已领也报成 `claimed`）会让宿主补一个假的领取时间戳、
+  并且当天不再重试，属于契约违规。
 - 错误码词表以 `src/http.mjs` 的 `CODES` 为准，并与 `ERROR-CODES.md §3` 一一对应。
-
 

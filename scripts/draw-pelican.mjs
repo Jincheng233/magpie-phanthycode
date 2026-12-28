@@ -1,3 +1,4 @@
+import { dataUserAgent } from "../src/client-version.mjs"
 import { writeFileSync } from "node:fs"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
@@ -21,7 +22,7 @@ const auth = authNode()
 const access = String(auth.access || auth.key || "").trim()
 const HEADERS = {
   authorization: `Bearer ${access}`,
-  "user-agent": "phanthy-code-cli/2.51.0",
+  "user-agent": dataUserAgent(),
   "x-phanthy-client-source": "desktop",
   accept: "application/json",
 }

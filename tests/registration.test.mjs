@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { BASE_CLIENT_VERSION, dataUserAgent } from "../src/client-version.mjs"
 
 import {
   DeviceContractPending,
@@ -99,9 +100,9 @@ test("请求体字段顺序与官方客户端注入顺序一致", () => {
   assert.equal(body.edition, "phanthy_work")
 })
 
-test("body.version 是**官方客户端**版本号 2.51.0（不是插件版本）", () => {
-  assert.equal(OFFICIAL_APP_VERSION, "2.51.0")
-  assert.equal(registrationBody({ publicKey: "P", devicePublicKey: "D", deviceSignature: "S", inferencePublicKey: "I" }).version, "2.51.0")
+test("body.version 是**官方客户端**版本号（取自 client-version.mjs，不是插件版本）", () => {
+  assert.equal(OFFICIAL_APP_VERSION, BASE_CLIENT_VERSION)
+  assert.equal(registrationBody({ publicKey: "P", devicePublicKey: "D", deviceSignature: "S", inferencePublicKey: "I" }).version, BASE_CLIENT_VERSION)
   assert.notEqual(OFFICIAL_APP_VERSION, "0.1.0")
 })
 

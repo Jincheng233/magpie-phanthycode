@@ -1,3 +1,4 @@
+import { dataUserAgent } from "../src/client-version.mjs"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 
@@ -13,7 +14,7 @@ if (!access) {
 const res = await fetch("https://code.phanthy.com/api/phanthy_code/models", {
   headers: {
     authorization: `Bearer ${access}`,
-    "user-agent": "phanthy-code-cli/2.51.0",
+    "user-agent": dataUserAgent(),
     "x-phanthy-client-source": "desktop",
     accept: "application/json",
   },

@@ -1,4 +1,4 @@
-import { CODE_VALUES, CODES, baseHeaders, isLoginBroken } from "./http.mjs"
+import { CODE_VALUES, CODES, baseHeaders, isLoginBroken, retryAfter } from "./http.mjs"
 import { trustedUrlOf } from "./origin.mjs"
 import { isAccountDisabled } from "./status.mjs"
 
@@ -14,6 +14,15 @@ export class ApiError extends Error {
 }
 
 export const TIMEOUT = { short: 10_000, long: 120_000, stream: 300_000 }
+
+/**
+ * 可重试的状态：限流与上游暂不可用。
+ * **只对幂等方法重试**——`/v1/messages` 这类计费生成绝不自动重试（可能已经扣费）。
+ */
+const RETRYABLE_STATUS = new Set([429, 503])
+
+/** 单次等待超过这个预算就不重试了，直接把 429/503 交给宿主自己去冷却 */
+const RETRY_BUDGET_MS = 8_000
 
 export function headersFor(auth = {}, extra = {}) {
   const headers = baseHeaders({ "content-type": "application/json" })
@@ -45,9 +54,30 @@ export async function read(res, url = "") {
     throw Object.assign(new ApiError(message, { status, code, url, body }), {
       upstreamCode,
       vendorStatus: res.status,
+      // 带上原始 Retry-After，交给调用方决定退避；read 本身不睡
+      retryAfterRaw: res.headers?.get?.("retry-after") ?? null,
     })
   }
   return body
+}
+
+/**
+ * 从错误上还原 Retry-After 并算出等待毫秒数。
+ * 复用 http.mjs 的 retryAfter（已单测覆盖秒数 / HTTP-date / 1–60 秒钳制 / 5s→20s→20s 缺省退避）。
+ */
+export function retryDelayOf(error, attempt = 0) {
+  const raw = error?.retryAfterRaw
+  const response = raw == null
+    ? null
+    : { headers: { get: (key) => (String(key).toLowerCase() === "retry-after" ? raw : null) } }
+  return retryAfter(response, attempt)
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, Math.max(0, ms))
+    if (timer && typeof timer.unref === "function") timer.unref()
+  })
 }
 
 const KNOWN_CODES = new Set(CODE_VALUES)
@@ -83,17 +113,41 @@ export function errorCodeFor(status, body) {
   }
 }
 
-export async function get(path, auth, { timeout = TIMEOUT.short, method = "GET", body, headers, fetchImpl = globalThis.fetch, signal } = {}) {
+export async function get(
+  path,
+  auth,
+  { timeout = TIMEOUT.short, method = "GET", body, headers, fetchImpl = globalThis.fetch, signal, retries } = {},
+) {
   const url = trustedUrlOf(path).href
-  const timeoutSignal = AbortSignal.timeout(timeout)
-  const res = await fetchImpl(url, {
-    method,
-    headers: headersFor(auth, headers),
-    body: body === undefined ? undefined : JSON.stringify(body),
-    redirect: "manual",
-    signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
-  })
-  return read(res, url)
+  const verb = String(method).toUpperCase()
+  // 幂等读（模型目录 / 额度 / profile / rewards）遇到 429、503 可以按 Retry-After 重试一次；
+  // 计费生成与非幂等写（POST）永远只发一次。
+  const maxRetries = verb === "GET" ? Math.max(0, Math.min(2, retries ?? 1)) : 0
+  const send = async () => {
+    const timeoutSignal = AbortSignal.timeout(timeout)
+    const res = await fetchImpl(url, {
+      method: verb,
+      headers: headersFor(auth, headers),
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: "manual",
+      signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
+    })
+    return read(res, url)
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await send()
+    } catch (error) {
+      const aborted = signal?.aborted === true || error?.name === "AbortError" || error?.name === "TimeoutError"
+      if (aborted || attempt >= maxRetries) throw error
+      const status = Number(error?.vendorStatus ?? error?.status ?? 0)
+      if (!RETRYABLE_STATUS.has(status)) throw error
+      const wait = retryDelayOf(error, attempt)
+      // 上游要求等太久就别耗着了：直接把 429/503 交给宿主，由它的冷却机制处理
+      if (wait > RETRY_BUDGET_MS) throw error
+      await sleep(wait)
+    }
+  }
 }
 
 export function asModelError(e, modelId = "") {

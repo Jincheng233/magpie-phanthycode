@@ -128,7 +128,11 @@ export async function requestToken({
   try {
     body = text ? JSON.parse(text) : {}
   } catch {
-    throw new OAuthError(`换票端点返回的不是 JSON：${text.slice(0, 200)}`, {
+    // R10：换票请求体是 form-urlencoded 且带 refresh_token，网关/代理回显原文时片段会进日志与界面，
+    // 所以只报形状（content-type + 长度），绝不回显响应体片段。
+    const type = String(res.headers?.get?.("content-type") ?? "").split(";")[0].trim()
+    const shape = `${type ? type.slice(0, 60) : "未知 content-type"}，${text.length} 字节`
+    throw new OAuthError(`换票端点返回的不是 JSON（${shape}）`, {
       status: res.status,
       code: "upstream_error",
     })

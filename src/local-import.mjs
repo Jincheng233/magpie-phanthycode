@@ -132,6 +132,14 @@ export function classifyCredential(config, { now = Date.now } = {}) {
   }
 }
 
+// 只保留错误类型/errno 这类短标识：JSON.parse 的 message 会回显输入片段，
+// 而这里的输入是含 accessToken / refreshToken 的凭据文件（R10），原文绝不进日志与界面。
+function errorKindOf(error) {
+  const raw = String(error?.code ?? error?.name ?? "Error")
+  const safe = raw.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 40)
+  return safe || "Error"
+}
+
 export function detectLocalLogin({
   home = homedir(),
   now = Date.now,
@@ -149,7 +157,8 @@ export function detectLocalLogin({
         entry.shape = describe(parsed)
         entry.classification = classifyCredential(parsed, { now })
       } catch (error) {
-        entry.parseError = String(error?.message ?? error)
+        // R10：原来直接存 error.message，会把凭据文件片段带进 summarizeDetection 的行文本
+        entry.parseError = `读取或解析失败（${errorKindOf(error)}）`
       }
     }
     candidates.push(entry)

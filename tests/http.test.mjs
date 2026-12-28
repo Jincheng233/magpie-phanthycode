@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { BASE_CLIENT_VERSION, dataUserAgent } from "../src/client-version.mjs"
 
 import {
   CODES,
@@ -33,21 +34,21 @@ test("CODES 提供稳定且不可变的错误码词表", () => {
   }, TypeError)
 })
 
-test("baseHeaders 用官方数据面 UA，并带 2.51.0 的来源/版本/设备指纹头", () => {
+test("baseHeaders 用官方数据面 UA，并带当前客户端版本的来源/版本/设备指纹头", () => {
   const headers = baseHeaders()
   assert.equal(headers["user-agent"], OFFICIAL_UA)
-  assert.equal(OFFICIAL_UA, "phanthy-code-cli/2.51.0")
+  assert.equal(OFFICIAL_UA, dataUserAgent(BASE_CLIENT_VERSION))
   assert.match(OFFICIAL_UA, /^phanthy-code-cli\/\d+\.\d+\.\d+$/)
   assert.ok(!OFFICIAL_UA.startsWith("magpie"))
   assert.equal(OFFICIAL_INFERENCE_UA, "claude-cli/2.1.92 (external, cli)")
   assert.equal(headers["x-app"], "cli")
   assert.equal(headers["x-phanthy-client-source"], "desktop")
-  assert.equal(headers["x-phanthy-client-version"], "2.51.0")
-  assert.equal(OFFICIAL_APP_VERSION, "2.51.0")
+  assert.equal(headers["x-phanthy-client-version"], BASE_CLIENT_VERSION)
+  assert.equal(OFFICIAL_APP_VERSION, BASE_CLIENT_VERSION)
   assert.equal(headers.accept, "application/json")
   const device = JSON.parse(Buffer.from(headers["x-phanthy-cli-device"], "base64url").toString("utf8"))
   assert.equal(device.version, 1)
-  assert.equal(device.cliVersion, "2.51.0")
+  assert.equal(device.cliVersion, BASE_CLIENT_VERSION)
   assert.equal(typeof device.platform, "string")
   assert.equal(typeof device.arch, "string")
   assert.equal(typeof device.osRelease, "string")
@@ -72,7 +73,7 @@ test("officialDeviceHeader 可注入固定平台，IPv4 候选与版本字段可
   assert.equal(device.platform, "win32")
   assert.equal(device.arch, "x64")
   assert.equal(device.osRelease, "10.0.26300")
-  assert.equal(device.cliVersion, "2.51.0")
+  assert.equal(device.cliVersion, BASE_CLIENT_VERSION)
 })
 
 test("jsonResponse 返回 JSON，并允许覆盖 Content-Type", async () => {

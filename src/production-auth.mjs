@@ -3,6 +3,7 @@ import {
   adoptInstallationByScope,
   ensureInstallation,
   renewInferenceKey,
+  restoreInferenceKey,
   saveInstallation,
 } from "./device-key.mjs"
 import { accountScopeOf } from "./credential.mjs"
@@ -157,6 +158,10 @@ export async function ensureInstallationReady({ account, auth, fetchImpl, now = 
         })
         record = saveInstallation(key, { ...record, registeredAt: now(), registrationStatus: out?.response?.status ?? 200 })
       } catch (error) {
+        // 注册失败就把 inference 钥换回旧的一对（renewInferenceKey 留在 previous* 槽里）：
+        // 否则盘上留着一把服务端从未登记的新公钥，而已签发的票仍绑在旧公钥上，
+        // isInferenceTokenExpired 会一直为真 —— 推理面永久 403，且下次注册还要再换一把新钥。
+        record = restoreInferenceKey(key, record, { now })
         const code = String(error?.code ?? error?.body?.error?.code ?? "")
         const binding = error?.status === 409 || /desktop_installation_conflict/.test(code)
         if (binding) {

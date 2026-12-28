@@ -17,6 +17,18 @@ export const OFFICIAL_UA_ALLOWLIST = new Set([
   "claude-cli/2.1.92 (external, cli)",
 ])
 
+/**
+ * 1.0.5：官方客户端 UA 按**形状**放行。
+ * 版本号每几周就随客户端发布前进（实测 2.56.3），写死字面量会让下一次升级直接判红；
+ * 这里只认 `phanthy-code-cli/<x.y.z>` 这个官方产品名与版本形状。
+ */
+export const OFFICIAL_UA_PATTERNS = [/^phanthy-code-cli\/\d{1,3}\.\d{1,3}\.\d{1,3}$/]
+
+function isAllowedUa(value) {
+  if (OFFICIAL_UA_ALLOWLIST.has(value)) return true
+  return OFFICIAL_UA_PATTERNS.some((re) => re.test(value))
+}
+
 const UA_PATTERNS = [
   /["']user-agent["']\s*:\s*([`"'])([\s\S]*?)\1/gi,
   /\.set\(\s*["']user-agent["']\s*,\s*([`"'])([\s\S]*?)\1\s*\)/gi,
@@ -91,7 +103,7 @@ export function scanUserAgents(root) {
     for (const { value, line } of found) {
       const trimmedValue = value.trim()
       if (trimmedValue === "") continue
-      if (OFFICIAL_UA_ALLOWLIST.has(trimmedValue)) continue
+      if (isAllowedUa(trimmedValue)) continue
       if (OWN_PRODUCT.test(trimmedValue)) {
         rows.push({
           level: "fail", file: rel, line, value: trimmedValue,

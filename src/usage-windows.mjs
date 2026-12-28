@@ -59,14 +59,22 @@ export async function buildUsageReport({
   const expiring = finiteOf(wallet?.expiringWithin30Days, wallet?.expiring_within_30_days)
   const nextExpiryRaw = wallet?.nextExpiry ?? wallet?.next_expiry
   const runsOutAt = nextExpiryRaw ? toIso(nextExpiryRaw, "runsOutAt", { offset: PLAN_TZ_OFFSET }) : undefined
-  const hasExpiring = expiring !== undefined && expiring > 0 && Boolean(runsOutAt)
+  // 临期是「这批积分快过期了」这件事本身，不该因为上游没报具体日期就整条消失：
+  // 缺 nextExpiry 时仍然提示，只是话术降级成「30 天内到期」，并且不挂 runsOutAt/runsOut
+  // （没有日期的时间字段只会让卡片渲染出一个空日期）。
+  const hasExpiring = expiring !== undefined && expiring > 0
+  const expiringNote = hasExpiring
+    ? runsOutAt
+      ? `${formatPoints(expiring)} 将于 ${dayOf(runsOutAt)} 到期`
+      : `${formatPoints(expiring)} 积分 30 天内到期`
+    : ""
 
   const windows = []
 
   if (available !== undefined && total !== undefined && total > 0) {
     const notes = []
     if (reserved !== undefined && reserved > 0) notes.push(`任务预留 ${formatPoints(reserved)}`)
-    if (hasExpiring) notes.push(`${formatPoints(expiring)} 将于 ${dayOf(runsOutAt)} 到期`)
+    if (hasExpiring) notes.push(expiringNote)
     windows.push(
       usageWindow({
         name: "积分余额",
@@ -74,7 +82,7 @@ export async function buildUsageReport({
         limit: total,
         unit: "积分",
         display: [`${formatPoints(available)} / ${formatPoints(total)}`, ...notes].join(" · "),
-        ...(hasExpiring ? { runsOutAt, runsOut: expiring } : {}),
+        ...(hasExpiring && runsOutAt ? { runsOutAt, runsOut: expiring } : {}),
       }),
     )
   } else if (available !== undefined) {
@@ -84,7 +92,7 @@ export async function buildUsageReport({
         balance: available,
         unit: "积分",
         display: formatPoints(available),
-        ...(hasExpiring ? { runsOutAt, runsOut: expiring } : {}),
+        ...(hasExpiring && runsOutAt ? { runsOutAt, runsOut: expiring } : {}),
       }),
     )
   }

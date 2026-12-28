@@ -13,7 +13,7 @@ import {
   importPublicKey,
   spkiB64Url,
 } from "./proof.mjs"
-import { fileOf, readJson, removeJson, writeJson } from "./store.mjs"
+import { fileOf, readJson, readJsonState, removeJson, writeJson } from "./store.mjs"
 
 function cacheDirOf() {
   return join(homedir(), ".cache", "magpie")
@@ -41,6 +41,28 @@ function requiredString(value, name) {
   return value
 }
 
+/**
+ * 读安装记录文件，把「读不出来」当错误抛出去，绝不当成「没有记录」。
+ *
+ * SPEC §十九 说「读失败一律当没有」，那条针对的是凭据/缓存：读不到就当没登录，重登一次即可。
+ * 设备身份没有这个退路 —— installationId 由 identity 公钥派生，本地是唯一来源；
+ * 一旦把 EACCES / EBUSY / EISDIR 当成「没有记录」，上层就会 ensureInstallation 另铸一把身份
+ * 并覆盖原文件，这台机器在服务端就变成了另一台设备（§十二 的 desktop_installation_conflict
+ * 是账号级终态，24 小时熔断）—— 属于封号类风险，所以这里 fail closed。
+ */
+function readInstallationFile(file) {
+  const state = readJsonState(file)
+  if (state.reason !== "unreadable") return state
+  const code = String(state.error?.code ?? "IO")
+  throw new ApiError(
+    `安装记录读不出来：${file}（${code}）。` +
+      "文件可能被其他进程临时占用、权限不足，或该路径被占住 —— 这**不是**「没有记录」。" +
+      "此时重建身份会换掉本机设备身份并多注册一次，所以本次一个字都没写；" +
+      "等占用释放或修好权限后重试，不要删这个文件。",
+    { status: 502, code: CODES.internalError },
+  )
+}
+
 export function installationFile(account) {
   return fileOf(KIND, { siteId: PROVIDER, account: requiredString(String(account ?? ""), "installationFile: account") })
 }
@@ -51,7 +73,8 @@ export function readInstallation(account) {
   const stamp = installationStamp(file)
   const hit = recordCache.get(account)
   if (hit && hit.stamp === stamp) return hit.value
-  const value = readJson(file, null)
+  const state = readInstallationFile(file)
+  const value = state.ok ? state.value : null
   if (!value || typeof value !== "object") {
     recordCache.set(account, { stamp, value: null })
     return null
@@ -149,6 +172,16 @@ export function removeInstallation(account) {
 export function saveInstallation(account, record) {
   const file = installationFile(account)
   const value = { ...record, schemaVersion: RECORD_SCHEMA_VERSION }
+  // 写之前先看目标文件：读不出来的文件绝不能被覆盖，否则完好的旧身份被悄悄换掉，
+  // 事后也无法判断原来是什么（这是 readInstallation 那条 fail-closed 的最后一道兜底）。
+  const current = readJsonState(file)
+  if (current.reason === "unreadable") {
+    throw new ApiError(
+      `安装记录读不出来，拒绝覆盖：${file}（${String(current.error?.code ?? "IO")}）。` +
+        "本次没有写入任何东西；先让占用释放或修好权限再重试。",
+      { status: 502, code: CODES.internalError },
+    )
+  }
   if (!writeJson(file, value)) {
     throw new ApiError(
       `安装记录写不进去：${file}（磁盘满 / 权限不足 / 路径不可写）。` +
@@ -236,15 +269,58 @@ export function renewInferenceKey(account, record, { now = Date.now } = {}) {
   const pair = generateEd25519KeyPair()
   return saveInstallation(account, {
     ...record,
+    // identity / device 跨重启不变，只有 inference 每次注册换新（§十二）。旧的一对留在
+    // previous* 槽里：注册失败时可以 restoreInferenceKey 换回来，否则盘上是没被登记的新公钥、
+    // 服务端签发的票还绑在旧公钥上，isInferenceTokenExpired 会一直为真，推理面全挂。
+    previousInferencePublicKey: String(record.inferencePublicKey ?? ""),
+    previousInferencePrivateKey: String(record.inferencePrivateKey ?? ""),
     inferencePublicKey: pair.publicKeyB64Url,
     inferencePrivateKey: pair.privateKeyB64Url,
     inferenceKeyAt: now(),
   })
 }
 
-export function ensureInstallation({ account, now = Date.now } = {}) {
+/**
+ * 撤销一次 renewInferenceKey：把 inference 换回旧的一对，并清掉 previous* 槽（只允许回滚一次，
+ * 不给它留来回摆的机会）。没有可回滚的旧钥时原样返回，不写盘。
+ */
+export function restoreInferenceKey(account, record, { now = Date.now } = {}) {
+  requiredString(String(account ?? ""), "restoreInferenceKey: account")
+  if (!record || typeof record !== "object") throw new TypeError("restoreInferenceKey: record 必须是安装记录对象")
+  const publicKey = String(record.previousInferencePublicKey ?? "")
+  const privateKey = String(record.previousInferencePrivateKey ?? "")
+  if (!publicKey || !privateKey) return record
+  const next = { ...record }
+  delete next.previousInferencePublicKey
+  delete next.previousInferencePrivateKey
+  return saveInstallation(account, {
+    ...next,
+    inferencePublicKey: publicKey,
+    inferencePrivateKey: privateKey,
+    inferenceKeyRestoredAt: now(),
+  })
+}
+
+export function ensureInstallation({ account, accountScope = "", now = Date.now } = {}) {
   const existing = readInstallation(account)
   if (existing) return { record: ensureKeyMaterial(account, existing, { now }), created: false }
+  // 本 account 键下没有记录，但同一个账号作用域可能已经有身份了：account 键是 uid（由凭据派生），
+  // refresh token 轮换后 uid 会变，此时若直接新建，就会在同一账号下铸出第二把 installationId，
+  // 第二条注册必然撞 desktop_installation_conflict（账号级终态）。先按 scope 认领既有身份。
+  // 不传 accountScope 时行为与以前完全一致（向后兼容）。
+  const scope = String(accountScope ?? "").trim()
+  if (scope) {
+    const adopted = adoptInstallationByScope(account, scope)
+    if (adopted) return { record: adopted, created: false, adopted: true }
+    // 同 scope 有身份、但那条还没注册成功（adoptInstallationByScope 只认「已注册」或「已熔断」的记录，
+    // 语义不能改）。这时更不能新建：本机还是同一台设备，只是首次注册没走完。把那条身份挪到本
+    // account 键下沿用；源文件保留 —— 没注册过的东西不替人删。
+    const loose = findInstallationByScope(scope)
+    if (loose) {
+      const { record: normalized } = normalizedKeyMaterial({ ...loose, account })
+      return { record: saveInstallation(account, normalized), created: false, adopted: true }
+    }
+  }
   const record = createInstallation({ account, now })
   saveInstallation(account, record)
   return { record, created: true }

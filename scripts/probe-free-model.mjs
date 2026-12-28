@@ -1,3 +1,4 @@
+import { dataUserAgent } from "../src/client-version.mjs"
 import { existsSync, readFileSync, writeFileSync, unlinkSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
@@ -64,7 +65,7 @@ const loader = await plugin.auth.loader(async () => ({ type: "api", key: access 
 
 const HEADERS = {
   authorization: `Bearer ${access}`,
-  "user-agent": "phanthy-code-cli/2.51.0",
+  "user-agent": dataUserAgent(),
   "x-phanthy-client-source": "desktop",
   accept: "application/json",
 }

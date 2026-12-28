@@ -105,14 +105,33 @@ export function exportPrivateKey(privateKey) {
   return privateKey.export({ format: "der", type: "pkcs8" }).toString("base64url")
 }
 
+// 私钥导入缓存：identity/device 两把长期不变，inference 每次注册换一把（§十二），
+// 长时间跑会不断往里加 —— 必须封顶，否则是条只涨不落的内存曲线。
+export const PRIVATE_KEY_CACHE_LIMIT = 32
+
 const privateKeyCache = new Map()
+
+/** 只给测试与诊断用：当前缓存了多少把私钥。 */
+export function privateKeyCacheSize() {
+  return privateKeyCache.size
+}
 
 export function importPrivateKey(encoded) {
   requiredString(encoded, "importPrivateKey: encoded")
   const hit = privateKeyCache.get(encoded)
-  if (hit) return hit
+  if (hit) {
+    // 命中后重插到队尾：Map 保持插入序，队首即最久未用，逐出它才能保住常用的三把。
+    privateKeyCache.delete(encoded)
+    privateKeyCache.set(encoded, hit)
+    return hit
+  }
   const key = createPrivateKey({ key: Buffer.from(encoded, "base64url"), format: "der", type: "pkcs8" })
   privateKeyCache.set(encoded, key)
+  while (privateKeyCache.size > PRIVATE_KEY_CACHE_LIMIT) {
+    const oldest = privateKeyCache.keys().next()
+    if (oldest.done) break
+    privateKeyCache.delete(oldest.value)
+  }
   return key
 }
 
