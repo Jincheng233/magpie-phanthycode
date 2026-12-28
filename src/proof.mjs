@@ -19,6 +19,13 @@ export const SIGNATURE_ALGORITHM = "ed25519"
 
 export const LF = "\n"
 
+/**
+ * 官方桌面端（2.56.3 的 activityStore bundle：`_()` = base64url(crypto.getRandomValues(new Uint8Array(18)))）
+ * 的账号面 nonce 是 18 字节 → 24 个 base64url 字符。
+ * 推理面（sidecar `Or4` / `XQ6(24)`）是 24 字节 → 32 字符，两者不要混用。
+ */
+export const DESKTOP_NONCE_BYTES = 18
+
 export function sha256B64Url(value) {
   const hash = createHash("sha256")
   if (typeof value === "string") hash.update(value, "utf8")

@@ -1,5 +1,41 @@
 # 更新记录
 
+## 1.0.7 — 2026-12-28
+
+封号定位后的关键修复：1.0.6 补回 7 个 `X-Stainless-*` 时把 `Runtime-Version` 直接取了宿主
+`process.version`，而 magpie 插件宿主是 Bun **1.5.0**（`v26.12.1`），官方 2.56.3 内嵌 Bun
+**1.3.14**（`v24.3.0`）—— 每条推理请求都带一个官方客户端不可能发出的运行时版本。
+门槛：`node --test tests/*.test.mjs` **742/742**；`node scripts/check.mjs` **50 项全过**。
+
+### 取证（第二轮解包补充）
+
+- `phanthy-codeo.exe`（153,907,584 B）与 `claude-sidecar.exe`（121,969,536 B）都内嵌
+  `Bun v1.3.14 (0d9b296a)`，二进制 6 处 `"v24.3.0"` 常量；官方 `$Sb()` node 分支发
+  `globalThis.process.version` → 实测真值 `v24.3.0`。
+- 本机 magpie 插件宿主进程 `magpie-bun.exe`（缓存 bun 1.5.0）：实测 `process.version = v26.12.1`。
+- 桌面 `activityStore` bundle：`_()` = `base64url(18 随机字节)`；推理面 sidecar `XQ6(24)` = 24 字节。
+
+### 修复
+
+- **`OFFICIAL_SDK_RUNTIME_VERSION = "v24.3.0"`**（`src/http.mjs`，P0）：`officialSdkHeaders()`
+  不再取宿主 `process.version`，与客户端版本基线同源钉住官方真值。
+- **`DESKTOP_NONCE_BYTES = 18`**（`src/proof.mjs`）：注册、`v1Canonical` 请求头与
+  `requestInferenceToken` 的 nonce 改为 18 字节（24 字符 base64url），与官方桌面端一致；
+  推理面 nonce 仍为 24 字节（32 字符）。
+- 新增 `tests/chan-f-runtime-pin.test.mjs` 3 例；`chan-e` 断言改为钉死值。
+- 文档：`PROTOCOL-INFERENCE.md` §二之四补充运行时版本漂移与账号面 nonce 证据。
+
+### 仍未解决（非插件层能完全消除）
+
+1. **传输层指纹**：magpie 宿主 Bun 1.5.0 与官方 Bun 1.3.14 的 TLS/JA4、HTTP/2 SETTINGS
+   与 header 顺序不同，插件改不了；只能靠后续 magpie 宿主版本更新靠近。
+2. **`x-phanthy-cli-device` 双物种**：sidecar 的 auto-router 用 6 字段（IP 不过滤），
+   桌面 `phanthy-codeo.exe` 的 `GVt.headers()` 用 12 字段（含 `collectedAt` / `hostname` /
+   `username` / `networkInterfaces` + MAC / `routes` / `defaultGateway`）；官方推理面注入的是
+   哪一种无法从安装包静态确证，插件保持 1.0.5 的 6 字段精简口径。
+3. **`anthropic-beta`**：官方 CLI 会按能力发一整套 beta flag，插件只透传宿主那份；未确证
+   宿主实际取值，不臆造。
+
 ## 1.0.6 — 2026-12-28
 
 主线是「按 2.56.3 安装包里的明文 JS 把官方固定头补回来」——1.0.5 把 `x-stainless-*` 整类删掉、把

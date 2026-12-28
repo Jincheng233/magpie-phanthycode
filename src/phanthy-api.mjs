@@ -4,7 +4,7 @@ import {
   CATALOG_PATH,
   parseCatalog,
 } from "./catalog.mjs"
-import { randomNonce, signCanonical, timestampNow, v1Canonical } from "./proof.mjs"
+import { DESKTOP_NONCE_BYTES, randomNonce, signCanonical, timestampNow, v1Canonical } from "./proof.mjs"
 import { identityPrivateKey, readInstallation } from "./device-key.mjs"
 import { REGISTER_PATH, buildRegistrationRequest } from "./registration.mjs"
 
@@ -42,7 +42,7 @@ export async function request({
     const installationId = String(sign.installationId ?? "").trim()
     if (!installationId) throw new TypeError("request: sign.installationId 必须是非空字符串")
     const timestamp = sign.timestamp ?? timestampNow()
-    const nonce = sign.nonce ?? randomNonce()
+    const nonce = sign.nonce ?? randomNonce(DESKTOP_NONCE_BYTES)
     const idempotencyKey = String(sign.idempotencyKey ?? "")
     const canonical = v1Canonical({
       method,
@@ -128,7 +128,7 @@ export async function requestInferenceToken({
       installationId: record.installationId,
       idempotencyKey: "",
       timestamp: timestampNow(now),
-      nonce: nonce ?? randomNonce(),
+      nonce: nonce ?? randomNonce(DESKTOP_NONCE_BYTES),
       sign: (canonical) => signWith(privateKey, canonical),
     },
   })

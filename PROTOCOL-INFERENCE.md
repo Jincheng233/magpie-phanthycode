@@ -127,6 +127,13 @@ qU = "0.80.0"                       // SDK 版本
 整个前缀丢了，等于每条请求少 7 个官方每次都发的头。1.0.6 改为：宿主带来的那份丢掉
 （magpie 用 `@ai-sdk/anthropic`，SDK 版本不同），自己按真值发（`officialSdkHeaders()`）。
 
+**⚠ `X-Stainless-Runtime-Version` 的运行时漂移（1.0.7 修）**：官方 `$Sb()` node 分支把
+`globalThis.process.version` 原样发上去；2.56.3 的 `claude-sidecar.exe` / `phanthy-codeo.exe`
+内嵌 **Bun v1.3.14**，二进制里 6 处 `"v24.3.0"` 常量，即官方实际发的是 `v24.3.0`。
+magpie 插件宿主是 **Bun 1.5.0**（`process.version = v26.12.1`），1.0.6 直接透传宿主版本，
+每条推理请求都带一个官方客户端不可能发出的 `x-stainless-runtime-version: v26.12.1`。
+1.0.7 钉住 `OFFICIAL_SDK_RUNTIME_VERSION = "v24.3.0"`（与客户端版本基线同源，官方换 Bun 时同步更新）。
+
 **② 会话头：官方每条请求都有**
 
 ```js
@@ -154,7 +161,12 @@ const o = f.get("x-phanthy-request")?.trim(); if (o) f.set("x-request-id", o);
 多发一个官方不会发的头，canonical 第 9 段也跟着不一样。1.0.6 改为条件发。
 （第 9 段在 `inferenceCanonical` 里随之从 `requiredString` 放宽成 `optionalString`，与官方 `?? ""` 对齐。）
 
-**④ 另外两条别弄错**
+**④ 账号面 nonce 是 18 字节（推理面是 24 字节）**：官方桌面 `activityStore` bundle 的
+`_()` = `base64url(crypto.getRandomValues(new Uint8Array(18)))` → 24 字符；推理面 sidecar
+`XQ6(24)` → 32 字符。1.0.7 的 `DESKTOP_NONCE_BYTES = 18` 分别用于注册、`v1Canonical` 请求头、
+`requestInferenceToken`；推理面仍保持 24 字节。
+
+**⑤ 另外几条别弄错**
 
 - `x-anthropic-billing-header`（`cc_version=2.1.92.<fingerprint>; cc_entrypoint=cli; cch=00000;`）
   是 **system prompt 里的文本块**（`ZC1()` 按块切分缓存），**不是 HTTP 头**，不补。

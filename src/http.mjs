@@ -53,6 +53,17 @@ export const OFFICIAL_CLIENT_SOURCE = "desktop"
  */
 export const OFFICIAL_SDK_PACKAGE_VERSION = "0.80.0"
 
+/**
+ * 官方 2.56.3 安装包内 Bun v1.3.14 的 `process.version`（二进制内 6 处 "v24.3.0" 常量）。
+ * 官方 SDK 的 `$Sb()` node 分支把 `globalThis.process.version` 原样写进
+ * `X-Stainless-Runtime-Version` —— 因为官方是 Bun 编译的，它发的是 Bun 的 Node 兼容版本 v24.3.0。
+ *
+ * 1.0.6 直接用了宿主 `process.version`，而 magpie 插件宿主是 Bun 1.5.0（`v26.12.1`），
+ * 于是每条推理请求都带一个官方客户端不可能发出的运行时版本，等于自报非官方。
+ * 1.0.7 改为钉住官方真值（与客户端版本基线同源；后续官方换 Bun 时同步更新）。
+ */
+export const OFFICIAL_SDK_RUNTIME_VERSION = "v24.3.0"
+
 /** @anthropic-ai/sdk 的 uK_()：process.platform → X-Stainless-OS */
 function stainlessOs(platform) {
   const text = String(platform ?? "").toLowerCase()
@@ -87,7 +98,8 @@ function stainlessArch(arch) {
  *
  * Runtime 报 "node" 而不是 "bun"：官方 vSb() 只认 Deno / EdgeRuntime / [object process]，
  * Bun 的 globalThis.process 同样满足，所以官方 sidecar 自己发的就是 node。
- * Runtime-Version 取 `process.version`（带 v 前缀），不是 `process.versions.node`。
+ * Runtime-Version 钉住官方安装包对应 Bun 的 `process.version`（v24.3.0），**不取宿主**
+ * `process.version`（magpie 宿主 Bun 1.5.0 的 v26.12.1 与官方 2.56.3 的 Bun 1.3.14 不一致）。
  *
  * 不发 `x-stainless-timeout`：官方只在传了 client timeout 时才带，本插件不设这个语义。
  */
@@ -98,7 +110,7 @@ export function officialSdkHeaders(proc = process) {
     "x-stainless-os": stainlessOs(proc?.platform),
     "x-stainless-arch": stainlessArch(proc?.arch),
     "x-stainless-runtime": "node",
-    "x-stainless-runtime-version": String(proc?.version ?? "unknown"),
+    "x-stainless-runtime-version": OFFICIAL_SDK_RUNTIME_VERSION,
     "x-stainless-retry-count": "0",
   }
 }

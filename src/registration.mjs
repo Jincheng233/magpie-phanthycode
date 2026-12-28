@@ -1,4 +1,5 @@
 import {
+  DESKTOP_NONCE_BYTES,
   deviceCanonical,
   randomNonce,
   signCanonical,
@@ -181,7 +182,7 @@ export function buildRegistrationRequest({
   assertSessionKeyShape(record, sessionKeyPublicKey)
 
   const timestamp = timestampNow(now)
-  const nonceValue = nonce ?? randomNonce()
+  const nonceValue = nonce ?? randomNonce(DESKTOP_NONCE_BYTES)
 
   const canonical = deviceCanonical({
     accountScope: scope,

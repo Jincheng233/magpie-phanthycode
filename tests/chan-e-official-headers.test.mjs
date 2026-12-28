@@ -15,7 +15,7 @@ process.env.USERPROFILE = home
 process.env.HOME = home
 
 const { PhanthyCodeAuthPlugin } = await import("../index.mjs")
-const { OFFICIAL_SDK_PACKAGE_VERSION, officialSdkHeaders } = await import("../src/http.mjs")
+const { OFFICIAL_SDK_PACKAGE_VERSION, OFFICIAL_SDK_RUNTIME_VERSION, officialSdkHeaders } = await import("../src/http.mjs")
 const { _resetInflight } = await import("../src/production-auth.mjs")
 const { saveInstallation } = await import("../src/device-key.mjs")
 const { generateEd25519KeyPair } = await import("../src/proof.mjs")
@@ -117,7 +117,8 @@ test("推理请求必须带官方 SDK 的 7 个 X-Stainless-* 头（1.0.5 之前
   assert.equal(sent["x-stainless-lang"], "js")
   assert.equal(sent["x-stainless-package-version"], "0.80.0")
   assert.equal(sent["x-stainless-runtime"], "node", "Bun 下官方 vSb() 同样返回 node")
-  assert.equal(sent["x-stainless-runtime-version"], process.version)
+  assert.equal(sent["x-stainless-runtime-version"], OFFICIAL_SDK_RUNTIME_VERSION)
+  assert.equal(OFFICIAL_SDK_RUNTIME_VERSION, "v24.3.0", "官方 2.56.3 内嵌 Bun v1.3.14 的 process.version")
   assert.equal(sent["x-stainless-retry-count"], "0")
   assert.equal(sent["x-stainless-os"], officialSdkHeaders()["x-stainless-os"])
   assert.equal(sent["x-stainless-arch"], officialSdkHeaders()["x-stainless-arch"])
