@@ -325,12 +325,19 @@ export function clientInstallCandidates(env = process.env, platform = process.pl
   }
   const pushExe = (file) => {
     const value = cleanWindowsPath(file)
-    if (!value || !/\.exe$/i.test(value)) return
-    push(value)
+    if (value && /\.exe$/i.test(value)) return push(value)
+    // env 显式覆盖允许 POSIX 绝对路径（CI / 跨平台单测复用同一候选装配逻辑）
+    const text = String(file ?? "").trim()
+    if (path.isAbsolute(text) && /\.exe$/i.test(text)) push(text)
   }
   const pushDir = (dir) => {
     const value = cleanWindowsPath(dir)
-    if (!value) return
+    if (!value) {
+      const text = String(dir ?? "").trim()
+      if (!path.isAbsolute(text)) return
+      for (const exe of CLIENT_EXE_NAMES) push(path.join(text, exe))
+      return
+    }
     for (const exe of CLIENT_EXE_NAMES) push(path.join(value, exe))
   }
   if (platform === "win32") {
