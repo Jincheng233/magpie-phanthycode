@@ -126,12 +126,22 @@ test("3xx 一律转 502 upstream_unavailable，且不跟随、不重试", async 
 })
 
 test("超时 / 取消不重试（脚本化响应监听真实 AbortSignal，而非手工伪造错误）", async () => {
-  // AbortSignal.timeout 在 10ms 后 abort，scriptedFetch 的 signalAware 自动 reject TimeoutError
+  // 显式 ref'd 定时器 + 真实 AbortSignal（Node 22 的 AbortSignal.timeout 定时器不保活事件循环），
+  // scriptedFetch 的 signalAware 自动 reject TimeoutError
   const timedOut = scriptedFetch([() => new Promise(() => {})])
-  await assert.rejects(
-    get(PATH, { access: "t" }, { fetchImpl: timedOut.impl, timeout: 10, sleep: INSTANT_SLEEP }),
-    (error) => error.name === "TimeoutError",
+  const timeoutController = new AbortController()
+  const timeoutTimer = setTimeout(
+    () => timeoutController.abort(new DOMException("The operation timed out.", "TimeoutError")),
+    10,
   )
+  await assert.rejects(
+    get(PATH, { access: "t" }, {
+      fetchImpl: timedOut.impl,
+      signal: timeoutController.signal,
+      sleep: INSTANT_SLEEP,
+    }),
+    (error) => error.name === "TimeoutError",
+  ).finally(() => clearTimeout(timeoutTimer))
   assert.equal(timedOut.calls.length, 1)
   assert.equal(timedOut.aborted, 1)
   assert.equal(timedOut.calls[0].signal.aborted, true, "fetch 收到的是真实已取消的复合 signal")

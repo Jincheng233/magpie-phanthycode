@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync } from "node:fs"
+import { readFileSync, writeFileSync, mkdirSync, chmodSync, renameSync, rmSync } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
@@ -60,6 +60,8 @@ export function writeJson(file, value) {
   let tmp = null
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    // mkdirSync 的 mode 会受 umask（常见 022）影响成 0755；显式 chmod 才保证私钥目录 0700。
+    if (process.platform !== "win32") chmodSync(dirname(file), 0o700)
     tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
     writeFileSync(tmp, JSON.stringify(value), { mode: 0o600, flag: "wx" })
     renameSync(tmp, file)
