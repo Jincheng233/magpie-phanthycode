@@ -38,6 +38,7 @@ export const PERSONA_A_HEADERS = Object.freeze([
   "x-stainless-runtime-version",
   "x-stainless-retry-count",
   "x-stainless-timeout",
+  "x-stainless-helper-method",
   "anthropic-dangerous-direct-browser-access",
 ])
 

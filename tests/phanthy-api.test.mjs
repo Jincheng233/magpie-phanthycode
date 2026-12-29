@@ -2,7 +2,21 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { useTempHome } from "./helpers/home.mjs"
 
-import { ApiError, errorCodeFor, isQuotaRefusal } from "../src/api.mjs"
+import {
+  ApiError,
+  catalogNoCacheHeaders,
+  errorCodeFor,
+  get,
+  headersFor,
+  isQuotaRefusal,
+  localProductEventsHeaders,
+  profileHeaders,
+  qrbDataHeaders,
+  telemetryHeaders,
+  tokenCodeHeaders,
+  tokenRefreshHeaders,
+  usageSummaryHeaders,
+} from "../src/api.mjs"
 import { CatalogShapeError } from "../src/catalog.mjs"
 import { BASE } from "../src/context.mjs"
 import { PROFILE_PATH, fetchCatalog, fetchProfile, fetchUsage, request } from "../src/phanthy-api.mjs"
@@ -47,6 +61,56 @@ test("GET：Bearer + 官方客户端 UA + 超时；不把 magpie 的 UA 透传�
   assert.ok(!String(calls[0].init.headers["user-agent"]).startsWith("magpie"))
   assert.ok(calls[0].init.signal, "每个请求都必须带超时 signal")
   assert.equal(calls[0].init.redirect, "manual", "数据面不得自动跟随跨站重定向")
+})
+
+test("端点级细分家族：qrbData / profile / usageSummary / catalogNoCache / token / telemetry 精确头集", () => {
+  const auth = { access: "access-families" }
+  const sorted = (h) => Object.keys(h).sort()
+
+  assert.deepEqual(sorted(qrbDataHeaders(auth)), [
+    "accept", "authorization", "content-type", "user-agent", "x-phanthy-client-source",
+  ])
+  assert.equal(qrbDataHeaders(auth)["x-app"], undefined, "qrb() 5 头无 x-app")
+  assert.equal(qrbDataHeaders(auth)["x-phanthy-client-source"], "desktop")
+  assert.equal(qrbDataHeaders(auth)["user-agent"], OFFICIAL_UA)
+
+  for (const fn of [profileHeaders, usageSummaryHeaders]) {
+    assert.deepEqual(fn(auth), { accept: "application/json", authorization: "Bearer access-families" })
+  }
+
+  assert.deepEqual(catalogNoCacheHeaders(auth), {
+    accept: "application/json",
+    "cache-control": "no-cache",
+    authorization: "Bearer access-families",
+  })
+
+  assert.deepEqual(tokenCodeHeaders(), { "content-type": "application/x-www-form-urlencoded" })
+  assert.deepEqual(tokenRefreshHeaders(), { "content-type": "application/json", accept: "application/json" })
+  assert.deepEqual(telemetryHeaders(auth), {
+    "content-type": "application/json",
+    authorization: "Bearer access-families",
+  })
+  assert.deepEqual(telemetryHeaders({}), { "content-type": "application/json" })
+
+  assert.deepEqual(localProductEventsHeaders({}, { anonymous: true }), {
+    "content-type": "application/json",
+    "x-product-anonymous": "1",
+  })
+  assert.deepEqual(localProductEventsHeaders({}, { anonymous: true, account: true }), {
+    "content-type": "application/json",
+  })
+
+  assert.deepEqual(headersFor(auth, {}, { family: "qrbData" }), qrbDataHeaders(auth))
+  assert.throws(() => headersFor(auth, {}, { family: "unknown" }), TypeError)
+})
+
+test("api.get 支持 family 参数，按端点族发头", async () => {
+  const { calls, fetchImpl } = recorder(jsonResponse({ ok: true }))
+  await get("/api/oauth/profile", AUTH, { family: "profile", fetchImpl })
+  assert.deepEqual(calls[0].init.headers, {
+    accept: "application/json",
+    authorization: "Bearer access-test",
+  })
 })
 
 test("402 → quota_exhausted，且不算登录失效", async () => {

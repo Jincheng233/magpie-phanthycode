@@ -1,6 +1,14 @@
 import { MAX_BODY_PREFIX_BYTES, readPrefix } from "./body-read.mjs"
 import { clockSkewMsOf } from "./clock-skew.mjs"
-import { CODE_VALUES, CODES, baseHeaders, isLoginBroken, retryAfter } from "./http.mjs"
+import {
+  CODE_VALUES,
+  CODES,
+  OFFICIAL_CLIENT_SOURCE,
+  OFFICIAL_UA,
+  baseHeaders,
+  isLoginBroken,
+  retryAfter,
+} from "./http.mjs"
 import { trustedUrlOf } from "./origin.mjs"
 import { isAccountDisabled } from "./status.mjs"
 
@@ -40,18 +48,72 @@ export const RETRY_BUDGET_MS = 8_000
  *   family="catalog" 官方模型目录 2 头（authorization + accept: application/json）
  *   family="signed"  官方签名活动桥：只发显式 extra + Bearer，
  *                    绝不注入 user-agent / x-app / x-phanthy-client-source
+ *
+ * 2026-12-30 按 2.56.3 二进制细分的端点族（见 GRANULAR_FAMILIES）：
+ *   qrbData / catalogNoCache / profile / usageSummary / tokenCode / tokenRefresh /
+ *   telemetry / localEvents
  */
+const GRANULAR_FAMILIES = Object.freeze({
+  // qrb() @0x712c24f：数据面通用 5 头，声明 desktop 但不带 x-app
+  qrbdata: {
+    headers: () => ({
+      accept: "application/json",
+      "content-type": "application/json",
+      "user-agent": OFFICIAL_UA,
+      "x-phanthy-client-source": OFFICIAL_CLIENT_SOURCE,
+    }),
+    bearer: true,
+  },
+  // 模型目录 @0x689f940：Accept + Cache-Control: no-cache
+  catalognocache: {
+    headers: () => ({ accept: "application/json", "cache-control": "no-cache" }),
+    bearer: true,
+  },
+  // RX4() @0x712e5d0 /api/oauth/usage/summary 与 /api/oauth/profile 附近：仅 Accept（8s）
+  profile: { headers: () => ({ accept: "application/json" }), bearer: true },
+  usagesummary: { headers: () => ({ accept: "application/json" }), bearer: true },
+  // /oauth/token code 换票：仅 Content-Type（20s），不显式发 UA / Authorization
+  tokencode: {
+    headers: () => ({ "content-type": "application/x-www-form-urlencoded" }),
+    bearer: false,
+  },
+  // /oauth/token refresh @0x5f59cde：Content-Type + Accept（8s），不显式发 UA
+  tokenrefresh: {
+    headers: () => ({ "content-type": "application/json", accept: "application/json" }),
+    bearer: false,
+  },
+  // 云端产品事件代发 $G4 @0x7134768：仅 Content-Type + 可选 Authorization（8s，64KiB）
+  telemetry: { headers: () => ({ "content-type": "application/json" }), bearer: true },
+  // 本地上传 /api/product-events：Content-Type + 可选 Authorization / X-Product-Anonymous
+  localevents: { headers: () => ({ "content-type": "application/json" }), bearer: true },
+})
+
+/** 绝不允许发出 `Authorization: Bearer ` 空值：那等于自报凭据损坏。 */
+function attachBearer(headers, auth) {
+  const token = auth?.access || auth?.token || auth?.key
+  if (Object.prototype.hasOwnProperty.call(headers, "authorization")) {
+    const value = String(headers.authorization ?? "").trim()
+    if (!value || /^Bearer\s*$/i.test(value)) delete headers.authorization
+    else if (token) headers.authorization = `Bearer ${String(token).trim()}`
+  } else if (token) {
+    headers.authorization = `Bearer ${String(token).trim()}`
+  }
+  return headers
+}
+
 export function headersFor(auth = {}, extra = {}, { family = "data" } = {}) {
   const kind = String(family ?? "data").toLowerCase()
   if (kind !== "data" && kind !== "catalog" && kind !== "signed") {
-    throw new TypeError(`headersFor: 未知头集 family=${String(family)}`)
+    const spec = GRANULAR_FAMILIES[kind]
+    if (!spec) throw new TypeError(`headersFor: 未知头集 family=${String(family)}`)
+    const headers = Object.assign(spec.headers(), extra)
+    return spec.bearer ? attachBearer(headers, auth) : headers
   }
   const headers = kind === "data"
     ? baseHeaders({ "content-type": "application/json" })
     : kind === "catalog" ? { accept: "application/json" } : {}
   const token = auth?.access || auth?.token || auth?.key
   const merged = Object.assign(headers, extra)
-  // 绝不允许发出 `Authorization: Bearer ` 空值：那等于自报凭据损坏。
   if (Object.prototype.hasOwnProperty.call(merged, "authorization")) {
     const value = String(merged.authorization ?? "").trim()
     if (!value || /^Bearer\s*$/i.test(value)) delete merged.authorization
@@ -60,6 +122,18 @@ export function headersFor(auth = {}, extra = {}, { family = "data" } = {}) {
     merged.authorization = `Bearer ${String(token).trim()}`
   }
   return merged
+}
+
+/** 供 phanthy-api.mjs / oauth.mjs / product-events.mjs 按调用点精确接线的新家族函数 */
+export const qrbDataHeaders = (auth = {}, extra = {}) => headersFor(auth, extra, { family: "qrbData" })
+export const profileHeaders = (auth = {}, extra = {}) => headersFor(auth, extra, { family: "profile" })
+export const usageSummaryHeaders = (auth = {}, extra = {}) => headersFor(auth, extra, { family: "usageSummary" })
+export const catalogNoCacheHeaders = (auth = {}, extra = {}) => headersFor(auth, extra, { family: "catalogNoCache" })
+export const tokenCodeHeaders = (extra = {}) => headersFor({}, extra, { family: "tokenCode" })
+export const tokenRefreshHeaders = (extra = {}) => headersFor({}, extra, { family: "tokenRefresh" })
+export const telemetryHeaders = (auth = {}, extra = {}) => headersFor(auth, extra, { family: "telemetry" })
+export function localProductEventsHeaders(auth = {}, { anonymous = false, account = false } = {}) {
+  return headersFor(auth, anonymous && !account ? { "x-product-anonymous": "1" } : {}, { family: "localEvents" })
 }
 
 export async function read(res, url = "") {
@@ -162,6 +236,7 @@ export async function get(
     method = "GET",
     body,
     headers,
+    family = "data",
     fetchImpl = globalThis.fetch,
     signal,
     retries,
@@ -178,7 +253,7 @@ export async function get(
     const timeoutSignal = AbortSignal.timeout(timeout)
     const res = await fetchImpl(url, {
       method: verb,
-      headers: headersFor(auth, headers),
+      headers: headersFor(auth, headers, { family }),
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: "manual",
       signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,

@@ -43,6 +43,7 @@ import {
   clockSkewMsOf,
   desktopSessionState,
   ensureInstallationReady,
+  inferenceTokenPayload,
   isInstallationReady,
   refreshInferenceToken,
 } from "./src/production-auth.mjs"
@@ -54,6 +55,7 @@ import {
   defaultDeviceHeader,
   isLoginBroken,
   inferenceHeaders,
+  officialStreamHeaders,
   readPrefix,
 } from "./src/http.mjs"
 import {
@@ -121,6 +123,23 @@ const ANTHROPIC_VERSION = "2023-06-01"
  * 宿主自己带了 session 头时以宿主的为准，这里只补缺。
  */
 const SESSION_ID = randomRequestId()
+
+/** 官方 SDK 在 stream helper 下补 `X-Stainless-Helper-Method: stream` */
+function isStreamingBody(body) {
+  try {
+    const parsed = JSON.parse(String(body ?? ""))
+    return Boolean(parsed && typeof parsed === "object" && parsed.stream === true)
+  } catch {
+    return false
+  }
+}
+
+/** 推理票载荷里的 `inference_public_key` 与安装记录公钥是否一致；失配时重签必被服务端拒验 */
+function inferenceKeyMatchesToken(record, token) {
+  const expected = String(record?.inferencePublicKey ?? "").trim()
+  const payload = inferenceTokenPayload(token)
+  return Boolean(expected && payload && String(payload.inference_public_key ?? "") === expected)
+}
 
 /** 官方 sidecar `xy()` 对 403 换票只认精确 error.code，不做正文模糊匹配 */
 function isRequestNotAuthorized(text) {
@@ -363,6 +382,7 @@ let referralFetchedFor = ""
    */
   function backgroundFetchFor(account, tag) {
     return async (url, init) => {
+      assertNotHalted(account)
       if (!backgroundBudget.allow(`${account}:bgFetch`, { limit: DEFAULT_MAX_CALLS })) {
         throw new ApiError(
           `后台出站预算已用尽（${tag}）：${DEFAULT_MAX_CALLS} 条 / ${DEFAULT_WINDOW_MS / 60_000} 分钟，本次不发送。`,
@@ -391,6 +411,12 @@ let referralFetchedFor = ""
 
   function fireTelemetryOnce(name, account, { auth, periodMs = 0, detail = {} } = {}) {
     if (!telemetryAllowed() || !account) return
+    // 终局熔断后连产品事件都不能带 Bearer 出站（fireProductEvent 自身不查熔断）。
+    try {
+      assertNotHalted(account)
+    } catch {
+      return
+    }
     const key = `${account}\n${name}`
     const now = Date.now()
     if (name === PRODUCT_EVENTS.appDailyActive) {
@@ -409,6 +435,25 @@ let referralFetchedFor = ""
     const n = Number(record?.clockSkewMs)
     if (Number.isFinite(n) && Math.abs(n) <= 300_000) return Math.trunc(n)
     return clockSkewMsOf({ time: record?.inferenceTokenServerTime })
+  }
+
+  /**
+   * P0-4：取回与当前推理票公钥匹配的安装记录。
+   * 先重读盘（403 换票可能已把新公钥/新票落到盘上，而闭包里仍是旧 installation），
+   * 仍失配才换票；直连 production-auth 的账号锁，绕开 inferenceRenewLock 的 3s 短回放
+   *（避免回放同一张失配票）。
+   */
+  async function matchingInferenceInstallation(account, auth, token, { fetch, signal } = {}) {
+    const current = readInstallation(account)
+    if (inferenceKeyMatchesToken(current, token)) return current
+    const renewed = await refreshInferenceToken({ account, auth, fetchImpl: fetch, signal })
+    if (!inferenceKeyMatchesToken(renewed, renewed?.inferenceToken)) {
+      throw new ApiError("推理令牌与 inference 公钥不匹配，无法重签原请求", {
+        status: 502,
+        code: CODES.internalError,
+      })
+    }
+    return renewed
   }
 
   /** OAuth refresh 单飞 + 429/5xx 退避负缓存，供 auth.refresh 与 401 桥内刷新共用 */
@@ -648,7 +693,12 @@ let referralFetchedFor = ""
                       rememberAccountSeen(who)
                       recordLoginSuccess()
                       succeeded = true
-                      fireProductEvent(PRODUCT_EVENTS.loginSucceeded, { auth: { access: token.access }, fetchImpl })
+                      // 终局熔断期内不再上报带 Bearer 的登录事件，也不把熔断异常伪装成登录失败。
+                      try {
+                        assertNotHalted(who.uid)
+                        fireProductEvent(PRODUCT_EVENTS.loginSucceeded, { auth: { access: token.access }, fetchImpl })
+                      } catch {
+                      }
 
                       return {
                         type: "success",
@@ -925,6 +975,22 @@ let referralFetchedFor = ""
               headers[lower] = value
             }
 
+            if (persona !== PERSONA_B) {
+              // 官方 OI6() / SDK buildHeaders：A 路每请求固定 accept 与独立 UUID
+              // `x-client-request-id`（与 x-phanthy-request / x-request-id 区分）；
+              // 流式 helper 再补 `X-Stainless-Helper-Method: stream`（放前缀丢弃之后，
+              // 宿主自带的 x-stainless-* 仍被一律丢掉，绝不污染指纹）。
+              headers.accept = "application/json"
+              const streaming = isStreamingBody(body)
+              Object.assign(
+                headers,
+                officialStreamHeaders({
+                  requestId: incoming.get("x-client-request-id"),
+                  stream: streaming,
+                }),
+              )
+            }
+
             // 官方桥的行为：入站有 x-phanthy-session 时把它改写成 x-claude-code-session-id，
             // 删掉 expert-id / skill-names（那两项目前只有 onboarding 证据模式才发），**保留** x-phanthy-session 转发。
             const phanthySession =
@@ -959,6 +1025,7 @@ let referralFetchedFor = ""
 
             let installation = null
             let inferenceToken = ""
+            let skew = 0
             let pathname = ""
             let requestId = ""
             let sessionId = ""
@@ -976,7 +1043,7 @@ let referralFetchedFor = ""
                 })
               }
               // 官方 `g2i()` 自检：时钟偏移 / 过期 / 公钥失配时提前换票，不撞 403。
-              let skew = clockSkewOf(installation)
+              skew = clockSkewOf(installation)
               const sessionState = desktopSessionState(installation, { clockSkewMs: skew })
               if (
                 sessionState.state === "expired" ||
@@ -1051,7 +1118,11 @@ let referralFetchedFor = ""
             let retryCount = 0
             for (let attempt = 0; needsProof && attempt < INFERENCE_MAX_RETRIES; attempt += 1) {
               if (res.status !== 403 || callerSignal?.aborted) break
-              if (Date.now() - retryStarted + INFERENCE_COOLDOWN_MS > INFERENCE_RETRY_BUDGET_MS) break
+              // 官方 `lnr=45000` 是整段换票重试的截止时刻，不是「每次冷却前还要预留一整个 Wnr=20000」：
+              // 只在已用尽总预算时停手，退避本身钳到剩余预算，保证总时长 ≤ 45s 且最多 mnr=4 次换票。
+              // 默认 20s 冷却 / 45s 预算下实际换 3 次（约 20s / 40s / 45s），
+              // 旧式 `elapsed + INFERENCE_COOLDOWN_MS > budget` 会在 40s 提前停手只换 2 次。
+              if (Date.now() - retryStarted >= INFERENCE_RETRY_BUDGET_MS) break
               const peek = await readPrefix(res.clone(), 65_536)
               const headerReason = res.headers?.get?.("x-phanthy-lease-reason") ?? ""
               const banReason = isTerminalBan(peek)
@@ -1068,8 +1139,13 @@ let referralFetchedFor = ""
               leaseReason = headerReason || leaseReason
 
               // 1.0.5：先退避 + 抖动，再**单飞**换票 —— 并发失败共用同一张新票（3 秒内直接回放）。
+              const remainingBudget = INFERENCE_RETRY_BUDGET_MS - (Date.now() - retryStarted)
+              const delay = Math.min(
+                inferenceRetryDelay(attempt, retryAfterSecondsOf(res)),
+                remainingBudget,
+              )
               try {
-                await sleep(inferenceRetryDelay(attempt, retryAfterSecondsOf(res)), callerSignal)
+                await sleep(delay, callerSignal)
               } catch {
                 break
               }
@@ -1085,8 +1161,24 @@ let referralFetchedFor = ""
               const nextToken = String(renewed?.inferenceToken ?? "").trim()
               if (!nextToken || nextToken === currentToken) break
               currentToken = nextToken
+              // P0-4：换票可能同时轮换 inference 公私钥（或回放了另一进程的新安装记录），
+              // 必须把闭包里的 installation / skew 同步到 renewed，否则后续 401 重签会
+              // 用旧私钥 + 新票签名，云端验签必败。
+              installation = renewed
+              skew = clockSkewOf(installation)
+              // 若票里的公钥与安装记录仍失配，先换一张与该公钥匹配的票再签。
+              if (!inferenceKeyMatchesToken(installation, nextToken)) {
+                const matched = await matchingInferenceInstallation(account, fresh, nextToken, {
+                  fetch: fetchImpl,
+                  signal: callerSignal,
+                })
+                installation = matched
+                skew = clockSkewOf(installation)
+                currentToken = String(matched?.inferenceToken ?? "").trim()
+                if (!currentToken || currentToken === nextToken) break
+              }
 
-              const retryTimestamp = timestampNow(Date.now, clockSkewOf(renewed))
+              const retryTimestamp = timestampNow(Date.now, skew)
               const retryNonce = randomNonce()
               const retryCanonical = inferenceCanonical({
                 method,
@@ -1095,16 +1187,16 @@ let referralFetchedFor = ""
                 nonce: retryNonce,
                 body,
                 authorization: headers.authorization,
-                inferenceToken: nextToken,
+                inferenceToken: currentToken,
                 requestId,
                 sessionId,
                 expertId,
                 skillNames,
               })
-              headers["x-phanthy-desktop-session"] = nextToken
+              headers["x-phanthy-desktop-session"] = currentToken
               headers["x-phanthy-proof-timestamp"] = retryTimestamp
               headers["x-phanthy-proof-nonce"] = retryNonce
-              headers["x-phanthy-proof-signature"] = signCanonical(inferenceKeyOf(renewed), retryCanonical)
+              headers["x-phanthy-proof-signature"] = signCanonical(inferenceKeyOf(installation), retryCanonical)
               // 官方 @anthropic-ai/sdk 每次重试都会递增 x-stainless-retry-count，
               // 固定 "0" 会让「重试中的请求」带一个官方不可能出现的头组合。
               retryCount += 1
@@ -1130,6 +1222,17 @@ let referralFetchedFor = ""
                   if (updated?.access && updated.access !== bearer) {
                     headers.authorization = `Bearer ${updated.access}`
                     if (needsProof && installation) {
+                      // P0-4：403 换票后若公钥/票失配，先取回匹配记录并同步会话头，
+                      // 再按新 bearer 重签 canonical（否则旧私钥 + 新票验签必败）。
+                      if (!inferenceKeyMatchesToken(installation, currentToken)) {
+                        const matched = await matchingInferenceInstallation(account, fresh, currentToken, {
+                          fetch: fetchImpl,
+                          signal: callerSignal,
+                        })
+                        installation = matched
+                        currentToken = String(matched?.inferenceToken ?? "").trim()
+                        headers["x-phanthy-desktop-session"] = currentToken
+                      }
                       const retryTimestamp = timestampNow(Date.now, clockSkewOf(installation))
                       const retryNonce = randomNonce()
                       const retryCanonical = inferenceCanonical({
@@ -1193,14 +1296,14 @@ let referralFetchedFor = ""
         assertNotHalted(usageKey)
         fireTelemetryOnce(PRODUCT_EVENTS.appDailyActive, usageKey, { auth })
 
-        // 设备身份在后台补齐：推理与签到都要它，而卡片正是用户会先看一眼的地方。
-        // 失败不阻塞额度 —— 只是没有那一行活动。
+        // 主动刷新（asked/printOnly）才补设备身份：只打开额度卡片不再自发触发设备注册。
+        // 被动刷新严格只读；失败也不阻塞额度。
         const registeredBefore = isDeviceRegistered(readInstallation(String(usageKey)))
-        void warmDevice(auth)
+        const forced = opt?.asked === true || opt?.printOnly === true
+        if (forced) void warmDevice(auth).catch(() => {})
 
         // 主动刷新（asked/printOnly）必须绕过 60s SWR 缓存，否则用户手点刷新拿到的还是旧额度。
         // 只清本账号的 usage 缓存，不影响其它账号；后台被动刷新仍走缓存，省上游调用。
-        const forced = opt?.asked === true || opt?.printOnly === true
         if (forced) {
           usageCache.clear(String(usageKey))
           walletCache?.clear(String(usageKey))
@@ -1320,6 +1423,14 @@ let referralFetchedFor = ""
         if (!auth || !bearerOf(auth)) return staticModels()
 
         const uid = uidOf(auth)
+        if (uid) {
+          // 终局熔断后连模型目录都不许带 Bearer 出站，直接回落静态表，不阻塞 UI。
+          try {
+            assertNotHalted(uid)
+          } catch {
+            return staticModels()
+          }
+        }
         const scope =
           accountScopeOf(auth, null) || accountScopeOf(auth, uid ? readInstallation(String(uid)) : null)
         const scopeTag = scope ? fingerprint(scope) : "noscope"
@@ -1386,6 +1497,11 @@ let referralFetchedFor = ""
   async function warmDevice(auth) {
     const account = uidOf(auth)
     if (!account) return null
+    try {
+      assertNotHalted(account)
+    } catch {
+      return null
+    }
     if (!backgroundBudget.allow(`${account}:warmDevice`, { limit: 3 })) return null
     if (isInstallationReady(readInstallation(account))) {
       deviceFailures.delete(account)
@@ -1656,6 +1772,7 @@ let referralFetchedFor = ""
     try {
       const account = String(uidOf(auth) ?? "").trim()
       if (!account) return null
+      assertNotHalted(account)
 
       if (inviteSources.readCode(account)) return null
 

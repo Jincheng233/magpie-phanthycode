@@ -1,22 +1,39 @@
-import { TIMEOUT } from "./api.mjs"
+import { createHash, randomUUID } from "node:crypto"
+import os from "node:os"
+
+import { telemetryHeaders, TIMEOUT, localProductEventsHeaders } from "./api.mjs"
 import { BASE } from "./context.mjs"
-import { OFFICIAL_UA } from "./http.mjs"
+import { OFFICIAL_APP_VERSION } from "./http.mjs"
 import { trustedUrlOf } from "./origin.mjs"
 
 /**
- * 产品事件子集（2026-12-29 新增）。
+ * 产品事件（2026-12-30 按官方 2.56.3 前端 i18n-DxF62y5S.js 与 Rust `$G4` @0x7134768 实测重构）。
  *
- * 官方桌面端经 `POST /api/phanthy_code/product_events` 上报 tengu_* 事件（1133 处埋点），
- * 失败时由 Rust IPC `upload_product_events` 代发，单条上限 65536 B，429 带 Retry-After。
- * 插件无法复刻全部埋点，但至少上报 4 个关键生命周期事件，避免服务端看到
- * 「有推理流量、零客户端事件」的额外画像矛盾。
+ * 官方前端信封（`POST /api/product-events`）：
+ *   { source:"desktop", install_id_hash, app_version, platform, os_version, arch, events:[...] }
+ * 单事件：
+ *   { event_name, properties, occurred_at:<ISO string>, dedupe_key, session_id? }
+ * 单批 ≤50 条、48KiB 上限；日预算按事件分级。
+ * 本地上报头：{"Content-Type":"application/json", ...(Authorization),
+ *              ...(anonymous && !account ? {"X-Product-Anonymous":"1"} : {})}
  *
+ * 云端代发桥 `$G4`（`POST /api/phanthy_code/product_events`）：
+ *   仅 {"Content-Type":"application/json"} + 可选 Authorization，8s，64KiB 上限，
+ *   绝不转发 x-product-anonymous，也不带 user-agent / accept / x-app / x-phanthy-client-source。
+ *
+ * 插件只用四类关键生命周期事件，避免「有推理流量、零客户端事件」的画像矛盾；
  * 设计约束：fail-silent、不重试、不阻塞主流程，可用 PHANTHY_DISABLE_PRODUCT_EVENTS=1 关闭。
  */
 
 export const PRODUCT_EVENTS_PATH = "/api/phanthy_code/product_events"
+export const LOCAL_PRODUCT_EVENTS_PATH = "/api/product-events"
 
+/** 云端代发桥单请求 64KiB 上限 */
 export const MAX_EVENT_BYTES = 65_536
+/** 官方前端本地批量上限：50 条 / 48KiB */
+export const MAX_LOCAL_BATCH_EVENTS = 50
+export const MAX_LOCAL_BATCH_BYTES = 48 * 1024
+export const PRODUCT_EVENT_SOURCE = "desktop"
 
 export const PRODUCT_EVENTS = Object.freeze({
   loginSucceeded: "login_succeeded",
@@ -25,38 +42,155 @@ export const PRODUCT_EVENTS = Object.freeze({
   apiRequestFailed: "api_request_failed",
 })
 
+/** 日预算按事件分级（官方前端分档口径，防单类事件刷屏） */
+export const PRODUCT_EVENT_DAILY_BUDGET = Object.freeze({
+  [PRODUCT_EVENTS.loginSucceeded]: 5,
+  [PRODUCT_EVENTS.appDailyActive]: 1,
+  [PRODUCT_EVENTS.messageSent]: 200,
+  [PRODUCT_EVENTS.apiRequestFailed]: 100,
+})
+
+export function dailyBudgetFor(name) {
+  const cap = PRODUCT_EVENT_DAILY_BUDGET[String(name ?? "")]
+  return Number.isFinite(cap) ? cap : 0
+}
+
 export function productEventsEnabled(env = process.env) {
   return String(env.PHANTHY_DISABLE_PRODUCT_EVENTS ?? "") !== "1"
 }
 
-export function buildProductEventPayload(name, { auth = {}, detail = {}, now = Date.now } = {}) {
+/** 稳定安装哈希：不回显主机名 / 用户名 / 家目录原文，进程内不变 */
+function defaultInstallIdHash() {
+  try {
+    const seed = JSON.stringify([
+      String(os.hostname?.() ?? ""),
+      String(os.userInfo?.().username ?? ""),
+      String(os.homedir?.() ?? ""),
+    ])
+    return createHash("sha256").update(seed).digest("hex")
+  } catch {
+    return createHash("sha256").update("phanthy-desktop").digest("hex")
+  }
+}
+
+const CACHED_INSTALL_ID_HASH = defaultInstallIdHash()
+
+/** detail 里可能带凭据或路由标记，不进产品事件 properties */
+const FORBIDDEN_PROPERTIES = new Set([
+  "token", "access", "access_token", "refresh", "refresh_token", "authorization",
+  "anonymous", "account", "password", "secret",
+])
+
+function safeProperties(detail) {
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return {}
+  const out = {}
+  for (const [key, value] of Object.entries(detail)) {
+    if (FORBIDDEN_PROPERTIES.has(key.toLowerCase())) continue
+    if (value === undefined) continue
+    out[key] = value
+  }
+  return out
+}
+
+/**
+ * 构造官方单事件：{ event_name, properties, occurred_at, dedupe_key, session_id? }。
+ * 返回 { token, payload } 以兼容既有调用形态。
+ */
+export function buildProductEventPayload(name, {
+  auth = {},
+  detail = {},
+  now = Date.now,
+  sessionId = "",
+  dedupeKey = "",
+} = {}) {
   const token = String(auth?.access || auth?.token || auth?.key || "").trim()
+  const eventName = String(name ?? "")
+  const at = Number(now())
+  const occurredAt = Number.isFinite(at) && at > 0
+    ? new Date(at).toISOString()
+    : new Date().toISOString()
+  const session = String(sessionId ?? "").trim()
   const payload = {
-    event: String(name ?? ""),
-    timestamp: Number(now()),
-    ...(detail && typeof detail === "object" ? detail : {}),
+    event_name: eventName,
+    properties: safeProperties(detail),
+    occurred_at: occurredAt,
+    dedupe_key: String(dedupeKey ?? "").trim() || `${eventName}:${randomUUID()}`,
+    ...(session ? { session_id: session } : {}),
   }
   return { token, payload }
 }
 
+/** 构造官方产品事件信封（本地批量上传与云端代发共用） */
+export function buildProductEventsEnvelope(events, {
+  installIdHash = CACHED_INSTALL_ID_HASH,
+  appVersion = OFFICIAL_APP_VERSION,
+  platform = process.platform,
+  osVersion = os.release(),
+  arch = process.arch,
+} = {}) {
+  return {
+    source: PRODUCT_EVENT_SOURCE,
+    install_id_hash: String(installIdHash ?? CACHED_INSTALL_ID_HASH),
+    app_version: String(appVersion ?? OFFICIAL_APP_VERSION),
+    platform: String(platform ?? ""),
+    os_version: String(osVersion ?? ""),
+    arch: String(arch ?? ""),
+    events: Array.isArray(events) ? events : [],
+  }
+}
+
+/** 按官方 50 条 / 48KiB 上限切分本地批次 */
+export function splitProductEventBatches(events, envelope = {}) {
+  const list = Array.isArray(events) ? events : []
+  const batches = []
+  let current = []
+  for (const event of list) {
+    const candidate = [...current, event]
+    const body = JSON.stringify(buildProductEventsEnvelope(candidate, envelope))
+    const tooMany = candidate.length > MAX_LOCAL_BATCH_EVENTS
+    const tooBig = Buffer.byteLength(body, "utf8") > MAX_LOCAL_BATCH_BYTES
+    if ((tooMany || tooBig) && current.length > 0) {
+      batches.push(current)
+      current = [event]
+    } else {
+      current = candidate
+    }
+  }
+  if (current.length > 0) batches.push(current)
+  return batches
+}
+
+/** 本地上传 `/api/product-events` 的完整请求体与头集 */
+export function buildLocalProductEventsRequest(events, {
+  auth = {},
+  anonymous = false,
+  account = false,
+  envelope = {},
+} = {}) {
+  const token = String(auth?.access || auth?.token || auth?.key || "").trim()
+  const body = JSON.stringify(buildProductEventsEnvelope(events, envelope))
+  return {
+    url: trustedUrlOf(LOCAL_PRODUCT_EVENTS_PATH, { base: BASE }).toString(),
+    headers: localProductEventsHeaders(token ? { access: token } : {}, { anonymous, account }),
+    body,
+    tooLarge: Buffer.byteLength(body, "utf8") > MAX_LOCAL_BATCH_BYTES ||
+      (Array.isArray(events) ? events.length : 0) > MAX_LOCAL_BATCH_EVENTS,
+  }
+}
+
+/** 云端代发桥（`/api/phanthy_code/product_events`）：仅 Content-Type + 可选 Authorization */
 export async function sendProductEvent(
   name,
-  { auth = {}, detail = {}, fetchImpl = globalThis.fetch, timeout = TIMEOUT.telemetry, signal, now = Date.now } = {},
+  { auth = {}, detail = {}, fetchImpl = globalThis.fetch, timeout = TIMEOUT.telemetry, signal, now = Date.now, sessionId = "" } = {},
 ) {
   if (!productEventsEnabled()) return { sent: false, reason: "disabled" }
   if (typeof fetchImpl !== "function") return { sent: false, reason: "no_fetch" }
-  const { token, payload } = buildProductEventPayload(name, { auth, detail, now })
-  const body = JSON.stringify({ events: [payload] })
+  const { token, payload } = buildProductEventPayload(name, { auth, detail, now, sessionId })
+  const body = JSON.stringify(buildProductEventsEnvelope([payload]))
   if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BYTES) return { sent: false, reason: "too_large" }
 
   const url = trustedUrlOf(PRODUCT_EVENTS_PATH, { base: BASE }).toString()
-  const headers = {
-    "content-type": "application/json",
-    "user-agent": OFFICIAL_UA,
-    accept: "application/json",
-  }
-  if (token) headers.authorization = `Bearer ${token}`
-  else headers["x-product-anonymous"] = "1"
+  const headers = telemetryHeaders(token ? { access: token } : {})
 
   const timeoutSignal = AbortSignal.timeout(timeout)
   try {

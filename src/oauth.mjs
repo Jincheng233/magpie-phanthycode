@@ -1,5 +1,5 @@
 import { BASE } from "./context.mjs"
-import { OFFICIAL_UA } from "./http.mjs"
+import { tokenCodeHeaders, tokenRefreshHeaders } from "./api.mjs"
 import { trustedUrlOf } from "./origin.mjs"
 
 export const CLIENT_ID = "phanthy-code-cli"
@@ -23,6 +23,10 @@ export const DEFAULT_EXPIRES_IN = 1800
 
 /** 官方 2.56.3 refresh 续期缺省 `expires_in` 时按 3600s（报告 2.3），换票仍按 1800s（报告 2.2） */
 export const DEFAULT_REFRESH_EXPIRES_IN = 3600
+
+/** 官方 2.56.3 `/oauth/token` 实测超时：code 换票 20s，refresh 8s */
+export const TOKEN_CODE_TIMEOUT_MS = 20_000
+export const TOKEN_REFRESH_TIMEOUT_MS = 8_000
 
 export class OAuthError extends Error {
   constructor(message, { status = 0, code = "", body } = {}) {
@@ -52,13 +56,13 @@ export function buildAuthorizeUrl({ base = BASE, redirectUri, state, codeChallen
   requiredString(codeChallenge, "buildAuthorizeUrl: codeChallenge")
 
   const url = trustedUrlOf(AUTHORIZE_PATH, { base: trimmedBase(base) })
-  url.searchParams.set("response_type", "code")
   url.searchParams.set("client_id", CLIENT_ID)
+  url.searchParams.set("response_type", "code")
   url.searchParams.set("redirect_uri", redirectUri)
   url.searchParams.set("scope", Array.isArray(scope) ? scope.join(" ") : String(scope))
-  url.searchParams.set("state", state)
   url.searchParams.set("code_challenge", codeChallenge)
   url.searchParams.set("code_challenge_method", "S256")
+  url.searchParams.set("state", state)
   for (const [key, value] of Object.entries(extra)) {
     if (value !== undefined && value !== null) url.searchParams.set(key, String(value))
   }
@@ -101,7 +105,15 @@ export function refreshBody({ refreshToken, scope = SCOPES } = {}) {
   }
 }
 
-export function parseTokenResponse(body, { defaultExpiresIn = DEFAULT_EXPIRES_IN } = {}) {
+/**
+ * 仅在 authorization_code 模式强制响应含 `refresh_token`；
+ * refresh_token 续期官方可能不回新 refresh，此时允许沿用调用方旧的 refresh。
+ */
+export function parseTokenResponse(body, {
+  defaultExpiresIn = DEFAULT_EXPIRES_IN,
+  requireRefreshToken = false,
+  fallbackRefresh = "",
+} = {}) {
   const access = typeof body?.access_token === "string" ? body.access_token.trim() : ""
   if (!access) {
     throw new OAuthError("换票响应里没有 access_token", {
@@ -111,7 +123,8 @@ export function parseTokenResponse(body, { defaultExpiresIn = DEFAULT_EXPIRES_IN
     })
   }
   const refresh = typeof body?.refresh_token === "string" ? body.refresh_token.trim() : ""
-  if (!refresh) {
+  const resolvedRefresh = refresh || String(fallbackRefresh ?? "").trim()
+  if (!resolvedRefresh && requireRefreshToken) {
     throw new OAuthError("换票响应里没有 refresh_token，无法自动续期", {
       status: 200,
       code: "missing_refresh_token",
@@ -122,7 +135,7 @@ export function parseTokenResponse(body, { defaultExpiresIn = DEFAULT_EXPIRES_IN
   const ttl = Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : defaultExpiresIn
   return {
     access,
-    refresh,
+    refresh: resolvedRefresh,
     expires: Date.now() + ttl * 1000,
     expiresIn: ttl,
     scope: typeof body?.scope === "string" ? body.scope : "",
@@ -135,7 +148,7 @@ export async function requestToken({
   body,
   json = false,
   fetchImpl = globalThis.fetch,
-  timeoutMs = 20_000,
+  timeoutMs = json ? TOKEN_REFRESH_TIMEOUT_MS : TOKEN_CODE_TIMEOUT_MS,
   signal,
 } = {}) {
   if (typeof fetchImpl !== "function") throw new TypeError("requestToken: fetchImpl 必须是函数")
@@ -149,13 +162,9 @@ export async function requestToken({
   const timeout = AbortSignal.timeout(timeoutMs)
   const res = await fetchImpl(url, {
     method: "POST",
-    // 显式钉官方 UA：否则宿主 Bun/Node fetch 会自动补 `user-agent: node` 或 `Bun/x.y`，
-    // 在官方客户端不可能出现的 UA 上再叠一层异常。
-    headers: {
-      "user-agent": OFFICIAL_UA,
-      "content-type": json ? "application/json" : "application/x-www-form-urlencoded",
-      accept: "application/json",
-    },
+    // 2.56.3 二进制实测：code 换票仅 Content-Type；refresh 是 Content-Type + Accept；
+    // 两条路径都不显式发 user-agent（由调用方 fetch 栈按官方形态处理）。
+    headers: json ? tokenRefreshHeaders() : tokenCodeHeaders(),
     body: json ? JSON.stringify(body) : form.toString(),
     redirect: "manual",
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -203,7 +212,7 @@ export async function exchangeAuthorizationCode({
     timeoutMs,
     signal,
   })
-  return parseTokenResponse(body)
+  return parseTokenResponse(body, { requireRefreshToken: true })
 }
 
 export async function refreshAccessToken({ refreshToken, base = BASE, fetchImpl, timeoutMs, signal } = {}) {
@@ -215,7 +224,10 @@ export async function refreshAccessToken({ refreshToken, base = BASE, fetchImpl,
     timeoutMs,
     signal,
   })
-  return parseTokenResponse(body, { defaultExpiresIn: DEFAULT_REFRESH_EXPIRES_IN })
+  return parseTokenResponse(body, {
+    defaultExpiresIn: DEFAULT_REFRESH_EXPIRES_IN,
+    fallbackRefresh: refreshToken,
+  })
 }
 
 export function isCredentialRejected(error) {

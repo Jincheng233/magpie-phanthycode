@@ -1,6 +1,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { execFileSync } from "node:child_process"
 
 /**
  * 官方客户端版本解析。
@@ -32,6 +33,8 @@ export const BASE_PROBED_AT = "2026-12-28"
 
 export const CLIENT_VERSION_ENV = "PHANTHY_CLIENT_VERSION"
 export const DISABLE_LOCAL_PROBE_ENV = "PHANTHY_DISABLE_LOCAL_PROBE"
+export const CLIENT_INSTALL_DIR_ENV = "PHANTHY_CLIENT_INSTALL_DIR"
+export const CLIENT_EXE_ENV = "PHANTHY_CLIENT_EXE"
 
 /**
  * 官方 SDK / 运行时 / CLI 版本基线（2026-12-28 由 2.56.3 安装包 claude-sidecar.exe 实测）。
@@ -51,10 +54,13 @@ export const SIDECAR_PATH_ENV = "PHANTHY_SIDECAR_PATH"
 
 /**
  * 本机 sidecar 二进制扫描窗口与体积上限（零网络，出错一律回落基线）。
- * 导入期只扫前 4MB，并按 64KB 分块流式扫描（带 512B 跨块重叠），
- * 避免一次读 32MB 再 toString("latin1") 做全局正则阻塞启动。
+ * 真实 2.56.3 安装包把常量打在 ~94MB~101MB（`nodejs.org/download/release/v24.3.0/`
+ * 约 94MB、`qU="0.80.0"` 约 97.8MB、`KQ="2.1.92"` 与 CLI UA 模板约 98.8MB、
+ * `phanthy-codeo.exe` 的 `_L="0.2.23"` 与 UA 模板约 100MB），所以窗口需覆盖 128MB。
+ * 按 64KB 分块流式扫描（带 512B 跨块重叠），命中即用锚点预筛 + 提前退出，
+ * 结果缓存 5 分钟，避免一次读 128MB 再 toString("latin1") 做全局正则阻塞启动。
  */
-export const SIDECAR_SCAN_WINDOW_BYTES = 4 * 1024 * 1024
+export const SIDECAR_SCAN_WINDOW_BYTES = 128 * 1024 * 1024
 export const MAX_SIDECAR_SIZE_BYTES = 256 * 1024 * 1024
 export const SDK_PROBE_TTL_MS = 5 * 60_000
 export const SDK_PROBE_CHUNK_BYTES = 64 * 1024
@@ -187,6 +193,129 @@ export function readPlistClientVersion(file) {
   }
 }
 
+const LOCALAPPDATA_KEY = "LOCALAPPDATA"
+const PROGRAMFILES_KEY = "PROGRAMFILES"
+const PROGRAMFILES_X86_KEY = "PROGRAMFILES(X86)"
+
+const CLIENT_EXE_NAMES = ["PhanthyWork.exe", "PhanthyCode.exe"]
+const PHANTHY_NAME_RE = /phanthy/i
+
+/** Windows 注册表查询（零网络、有超时、任何失败静默吞掉） */
+function regQueryLines(key, filter) {
+  try {
+    const args = ["query", key]
+    if (filter) args.push("/f", filter)
+    args.push("/s")
+    const out = execFileSync("reg.exe", args, {
+      encoding: "utf8",
+      timeout: 2000,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+    return String(out).split(/\r?\n/)
+  } catch {
+    return []
+  }
+}
+
+function cleanWindowsPath(value) {
+  let text = String(value ?? "").trim()
+  if (!text) return ""
+  if (text.includes("%")) text = text.replace(/%([^%]+)%/g, (_, name) => process.env[name] ?? "")
+  text = text.replace(/^"+|"+$/g, "").trim()
+  text = text.replace(/,[0-9]+\s*$/, "") // DisplayIcon 结尾的图标序号
+  text = text.replace(/[\\/]+$/, "")
+  if (!/^[A-Za-z]:[\\/]/.test(text) && !text.startsWith("\\\\")) return ""
+  return text
+}
+
+/** 从卸载项 / App Paths / HKLM(HKCU)\SOFTWARE\PhanthyWork 提取安装目录与 exe */
+function registryInstallPaths() {
+  const exes = []
+  const dirs = []
+  const keys = [
+    ["HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "Phanthy"],
+    ["HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "Phanthy"],
+    ["HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths", "Phanthy"],
+    ["HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths", "Phanthy"],
+    ["HKLM\\SOFTWARE\\PhanthyWork", null],
+    ["HKCU\\SOFTWARE\\PhanthyWork", null],
+  ]
+  for (const [key, filter] of keys) {
+    let current = ""
+    for (const line of regQueryLines(key, filter)) {
+      const keyMatch = /^(HKEY_[A-Z_]+\\[^\r\n]+)$/.exec(line)
+      if (keyMatch) {
+        current = keyMatch[1].trim()
+        continue
+      }
+      const valueMatch = /^\s*(\([^)]+\)|[A-Za-z0-9_. -]+)\s+REG_(?:SZ|EXPAND_SZ)\s+(.*)$/.exec(line)
+      if (!valueMatch) continue
+      if (current && !PHANTHY_NAME_RE.test(current) && !PHANTHY_NAME_RE.test(valueMatch[2])) continue
+      const value = cleanWindowsPath(valueMatch[2])
+      if (!value) continue
+      if (/\.exe$/i.test(value)) exes.push(value)
+      else dirs.push(value)
+    }
+  }
+  return { exes, dirs }
+}
+
+/** 可选：从本机进程表拿可执行文件路径（WMI 只读；失败静默） */
+function runningProcessExePaths() {
+  try {
+    const where = "name='PhanthyWork.exe' or name='PhanthyCode.exe' or name='claude-sidecar.exe' or name='phanthy-codeo.exe'"
+    const out = execFileSync("wmic", ["process", "where", where, "get", "ExecutablePath", "/format:list"], {
+      encoding: "utf8",
+      timeout: 2000,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+    return String(out)
+      .split(/\r?\n/)
+      .map((line) => /^\s*ExecutablePath=(.+)$/i.exec(line)?.[1])
+      .filter(Boolean)
+      .map(cleanWindowsPath)
+      .filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
+/** 系统盘 + C..Z 各盘符下的 PhanthyWork 目录（只读 stat，命中的盘才会加入候选） */
+function driveInstallDirs(env) {
+  const roots = []
+  const systemDrive = String(env.SystemDrive ?? "").trim().toUpperCase()
+  if (/^[A-Z]:?$/.test(systemDrive)) roots.push(`${systemDrive[0]}:\\`)
+  for (let code = 67; code <= 90; code += 1) {
+    const root = `${String.fromCharCode(code)}:\\`
+    if (!roots.includes(root)) roots.push(root)
+  }
+  const dirs = []
+  for (const root of roots) {
+    const dir = path.join(root, "PhanthyWork")
+    try {
+      if (fs.statSync(dir).isDirectory()) dirs.push(dir)
+    } catch {
+    }
+  }
+  return dirs
+}
+
+let windowsDiscoveryCache = { at: 0, exes: [], dirs: [] }
+
+function windowsDiscovered(env) {
+  const current = Date.now()
+  if (current - windowsDiscoveryCache.at < 60_000) return windowsDiscoveryCache
+  const registry = registryInstallPaths()
+  windowsDiscoveryCache = {
+    at: current,
+    exes: registry.exes,
+    dirs: registry.dirs,
+  }
+  return windowsDiscoveryCache
+}
+
 /** 本机官方客户端的安装位置候选（按命中概率排序，全部不存在就返回 ""） */
 export function clientInstallCandidates(env = process.env, platform = process.platform) {
   const out = []
@@ -194,16 +323,47 @@ export function clientInstallCandidates(env = process.env, platform = process.pl
     const text = String(value ?? "").trim()
     if (text && !out.includes(text)) out.push(text)
   }
+  const pushExe = (file) => {
+    const value = cleanWindowsPath(file)
+    if (!value || !/\.exe$/i.test(value)) return
+    push(value)
+  }
+  const pushDir = (dir) => {
+    const value = cleanWindowsPath(dir)
+    if (!value) return
+    for (const exe of CLIENT_EXE_NAMES) push(path.join(value, exe))
+  }
   if (platform === "win32") {
+    // 显式 env 逃生口优先级最高
+    pushExe(env[CLIENT_EXE_ENV])
+    pushDir(env[CLIENT_INSTALL_DIR_ENV])
+    const skipDiscovery = String(env[DISABLE_LOCAL_PROBE_ENV] ?? "") === "1"
+    if (!skipDiscovery) {
+      const discovered = windowsDiscovered(env)
+      for (const exe of discovered.exes) pushExe(exe)
+      for (const dir of discovered.dirs) pushDir(dir)
+    }
     const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local")
     const programFiles = env.PROGRAMFILES || "C:\\Program Files"
     const programFilesX86 = env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)"
-    for (const exe of ["PhanthyWork.exe", "PhanthyCode.exe"]) {
+    for (const exe of CLIENT_EXE_NAMES) {
       push(path.join(localAppData, "Programs", "PhanthyWork", exe))
       push(path.join(localAppData, "Programs", "PhanthyCode", exe))
       push(path.join(localAppData, "PhanthyWork", exe))
       push(path.join(programFiles, "PhanthyWork", exe))
       push(path.join(programFilesX86, "PhanthyWork", exe))
+    }
+    if (!skipDiscovery) {
+      for (const dir of driveInstallDirs(env)) pushDir(dir)
+      if (!out.some((file) => {
+        try {
+          return fs.statSync(file).isFile()
+        } catch {
+          return false
+        }
+      })) {
+        for (const exe of runningProcessExePaths()) pushExe(exe)
+      }
     }
   } else if (platform === "darwin") {
     push("/Applications/PhanthyWork.app/Contents/Info.plist")
@@ -217,6 +377,9 @@ function localProbeKey(env, platform) {
     platform,
     env[CLIENT_VERSION_ENV] ?? "",
     env[DISABLE_LOCAL_PROBE_ENV] ?? "",
+    env[CLIENT_EXE_ENV] ?? "",
+    env[CLIENT_INSTALL_DIR_ENV] ?? "",
+    env.SystemDrive ?? "",
     env.LOCALAPPDATA ?? "",
     env.PROGRAMFILES ?? "",
     env["PROGRAMFILES(X86)"] ?? "",
@@ -254,6 +417,7 @@ export function readLocalClientVersion({ env = process.env, platform = process.p
 /** 测试用：清掉本机探测缓存 */
 export function resetLocalVersionCache() {
   localProbeCache = { key: "", at: 0, version: "" }
+  windowsDiscoveryCache = { at: 0, exes: [], dirs: [] }
 }
 
 /**
@@ -303,47 +467,79 @@ export function normalizeCodeoUa(value) {
   return text
 }
 
-/**
- * 在 claude-sidecar.exe 的有限窗口字节里解析官方常量。
- * 对齐 2.56.3 安装包实测的 `qU="0.80.0"`、`KQ="2.1.92"`、`"v24.3.0"`、
- * `claude-cli/<KQ> (external, cli)` 形态；只返回命中的字段，坏值一律丢弃。
- * @param {Buffer|string} buf
- * @returns {{sdkVersion?: string, runtimeVersion?: string, claudeCliVersion?: string, inferenceUa?: string, codeoUa?: string}}
- */
-export function scanSidecarConstants(buf) {
-  if (!buf) return {}
-  const text = Buffer.isBuffer(buf) ? buf.toString("latin1") : String(buf)
-  if (text.length < 16) return {}
-  const out = {}
-
-  const sdk = /\bqU\s*=\s*["'](\d{1,3}(?:\.\d{1,3}){1,3}(?:[-+][0-9A-Za-z.-]{1,16})?)["']/.exec(text)
-  if (sdk) {
-    const version = normalizeSdkVersion(sdk[1])
-    if (version) out.sdkVersion = version
+/** 流式扫描状态：按 64KB 分块累积，跨块边界由调用方的 512B 重叠兜底 */
+function createSdkScanState() {
+  return {
+    sdkVersion: "",
+    claudeCliVersion: "",
+    codeoVersion: "",
+    inferenceUa: "",
+    codeoUa: "",
+    sawCliTemplate: false,
+    sawCodeoTemplate: false,
+    runtimeUrlCounts: new Map(),
+    runtimeQuotedCounts: new Map(),
   }
+}
 
-  const cli = /\bKQ\s*=\s*["'](\d{1,3}(?:\.\d{1,3}){1,3}(?:[-+][0-9A-Za-z.-]{1,16})?)["']/.exec(text)
-  if (cli) {
-    const version = normalizeSdkVersion(cli[1])
-    if (version) out.claudeCliVersion = version
+/** 锚点预筛：绝大多数 64KB 块不含任何常量，直接跳过后续正则 */
+const SDK_ANCHOR_RE = /qU\s*=|KQ\s*=|nodejs\.org\/download\/release|_L\s*=|claude-cli\/|phanthy-codeo\/|["']v\d/
+
+function absorbSdkChunk(state, text) {
+  if (typeof text !== "string" || text.length < 16) return
+  if (!SDK_ANCHOR_RE.test(text)) return
+
+  // 确切字面量：qU="0.80.0" / KQ="2.1.92" / _L="0.2.23"
+  if (!state.sdkVersion) {
+    const m = /\bqU\s*=\s*["']([^"']{1,48})["']/.exec(text)
+    if (m) state.sdkVersion = normalizeSdkVersion(m[1])
   }
-
-  const ua = /claude-cli\/(\d{1,3}(?:\.\d{1,3}){1,3}) \(external, cli\)/.exec(text)
-  if (ua) {
-    const parsed = parseInferenceUa(`claude-cli/${ua[1]} (external, cli)`)
-    if (parsed) {
-      out.inferenceUa = parsed.ua
-      if (!out.claudeCliVersion) out.claudeCliVersion = parsed.version
+  if (!state.claudeCliVersion) {
+    const m = /\bKQ\s*=\s*["']([^"']{1,48})["']/.exec(text)
+    if (m) state.claudeCliVersion = normalizeSdkVersion(m[1])
+  }
+  if (!state.codeoVersion) {
+    for (const m of text.matchAll(/\b_L\s*=\s*["']([^"']{1,48})["']/g)) {
+      const version = normalizeSdkVersion(m[1])
+      if (version) {
+        state.codeoVersion = version
+        break
+      }
     }
   }
 
-  // Bun 内嵌的 process.version 以 `"v24.3.0"` 字符串常量出现多次；选出现次数最多的合理值。
-  const counts = new Map()
-  for (const m of text.matchAll(/["']v(\d{1,3}\.\d{1,3}\.\d{1,3})["']/g)) {
-    const version = normalizeRuntimeVersion(`v${m[1]}`)
-    if (!version) continue
-    counts.set(version, (counts.get(version) ?? 0) + 1)
+  // Bun 内嵌 Node 运行时：真值在 nodejs.org/download/release/v<ver>/ 下载 URL 中，
+  // 优先于二进制里大量 `"v1.0.0"` 之类的占位字符串（后者仅作旧包/测试夹具兜底）。
+  for (const m of text.matchAll(/nodejs\.org\/download\/release\/(v\d{1,3}\.\d{1,3}\.\d{1,3}(?:[-+][0-9A-Za-z.-]{1,16})?)\//g)) {
+    const version = normalizeRuntimeVersion(m[1])
+    if (version) state.runtimeUrlCounts.set(version, (state.runtimeUrlCounts.get(version) ?? 0) + 1)
   }
+  for (const m of text.matchAll(/["'](v\d{1,3}\.\d{1,3}\.\d{1,3}(?:[-+][0-9A-Za-z.-]{1,16})?)["']/g)) {
+    const version = normalizeRuntimeVersion(m[1])
+    if (version) state.runtimeQuotedCounts.set(version, (state.runtimeQuotedCounts.get(version) ?? 0) + 1)
+  }
+
+  // 推理 UA：真实打包形态是模板串 `claude-cli/${KQ} (${process.env.USER_TYPE}, ...)`，
+  // 需与 KQ 字面量组合成 `claude-cli/<KQ> (external, cli)`；老包/测试夹具里的完整字面量继续支持。
+  if (!state.inferenceUa) {
+    const m = /claude-cli\/(\d{1,3}(?:\.\d{1,3}){1,3}) \(external, cli\)/.exec(text)
+    if (m) state.inferenceUa = parseInferenceUa(`claude-cli/${m[1]} (external, cli)`)?.ua ?? ""
+  }
+  if (!state.sawCliTemplate) {
+    state.sawCliTemplate = /claude-cli\/\$\{\s*KQ\s*\}\s*\(\s*\$\{\s*process\.env\.USER_TYPE\s*/.test(text)
+  }
+
+  // B 路 UA：真值来自 phanthy-codeo.exe 的 `_L="0.2.23"` + `phanthy-codeo/${_L}` 模板。
+  if (!state.codeoUa) {
+    const m = /phanthy-codeo\/(\d{1,3}(?:\.\d{1,3}){1,3})/.exec(text)
+    if (m) state.codeoUa = normalizeCodeoUa(`phanthy-codeo/${m[1]}`)
+  }
+  if (!state.sawCodeoTemplate) {
+    state.sawCodeoTemplate = /phanthy-codeo\/\$\{\s*_L\s*\}/.test(text)
+  }
+}
+
+function mostCommonVersion(counts) {
   let best = ""
   let bestCount = 0
   for (const [version, count] of counts) {
@@ -352,17 +548,52 @@ export function scanSidecarConstants(buf) {
       bestCount = count
     }
   }
-  if (best) out.runtimeVersion = best
+  return best
+}
 
-  const codeo = /phanthy-codeo\/(\d{1,3}(?:\.\d{1,3}){1,3})/.exec(text)
-  if (codeo) {
-    const ua = normalizeCodeoUa(`phanthy-codeo/${codeo[1]}`)
-    if (ua) out.codeoUa = ua
+function finalizeSdkState(state) {
+  const out = {}
+  if (state.sdkVersion) out.sdkVersion = state.sdkVersion
+  const runtime = mostCommonVersion(state.runtimeUrlCounts) || mostCommonVersion(state.runtimeQuotedCounts)
+  if (runtime) out.runtimeVersion = runtime
+
+  let cliVersion = state.claudeCliVersion
+  let inferenceUa = state.inferenceUa
+  if (!inferenceUa && state.sawCliTemplate && cliVersion) {
+    inferenceUa = parseInferenceUa(`claude-cli/${cliVersion} (external, cli)`)?.ua ?? ""
   }
+  if (inferenceUa) {
+    out.inferenceUa = inferenceUa
+    if (!cliVersion) cliVersion = parseInferenceUa(inferenceUa)?.version ?? ""
+  }
+  if (cliVersion) out.claudeCliVersion = cliVersion
+
+  let codeoUa = state.codeoUa
+  if (!codeoUa && state.sawCodeoTemplate && state.codeoVersion) {
+    codeoUa = normalizeCodeoUa(`phanthy-codeo/${state.codeoVersion}`)
+  }
+  if (codeoUa) out.codeoUa = codeoUa
   return out
 }
 
-/** 本机官方 sidecar 的有限候选路径；支持 PHANTHY_SIDECAR_PATH 显式注入 */
+/**
+ * 在官方二进制的有限窗口字节里解析常量。
+ * 对齐 2.56.3 安装包实测的 `qU="0.80.0"`、`KQ="2.1.92"`、
+ * `nodejs.org/download/release/v24.3.0/`、`` `claude-cli/${KQ} (${process.env.USER_TYPE}, ...)` ``、
+ * `_L="0.2.23"` + `` `phanthy-codeo/${_L}` `` 形态；只返回命中的字段，坏值一律丢弃。
+ * @param {Buffer|string} buf
+ * @returns {{sdkVersion?: string, runtimeVersion?: string, claudeCliVersion?: string, inferenceUa?: string, codeoUa?: string}}
+ */
+export function scanSidecarConstants(buf) {
+  if (!buf) return {}
+  const text = Buffer.isBuffer(buf) ? buf.toString("latin1") : String(buf)
+  if (text.length < 16) return {}
+  const state = createSdkScanState()
+  absorbSdkChunk(state, text)
+  return finalizeSdkState(state)
+}
+
+/** 本机官方 sidecar / codeo 的候选路径；支持 PHANTHY_SIDECAR_PATH 显式注入 */
 export function sidecarCandidates(env = process.env, platform = process.platform) {
   const out = []
   const push = (value) => {
@@ -372,10 +603,12 @@ export function sidecarCandidates(env = process.env, platform = process.platform
   push(env[SIDECAR_PATH_ENV])
   for (const install of clientInstallCandidates(env, platform)) {
     const dir = path.dirname(install)
-    push(path.join(dir, "claude-sidecar.exe"))
-    push(path.join(dir, "resources", "claude-sidecar.exe"))
-    push(path.join(dir, "resources", "app", "claude-sidecar.exe"))
-    push(path.join(dir, "bin", "claude-sidecar.exe"))
+    for (const name of ["claude-sidecar.exe", "phanthy-codeo.exe"]) {
+      push(path.join(dir, name))
+      push(path.join(dir, "resources", name))
+      push(path.join(dir, "resources", "app", name))
+      push(path.join(dir, "bin", name))
+    }
   }
   if (platform !== "win32") {
     push(path.join(os.homedir(), ".phanthy", "claude-sidecar"))
@@ -389,22 +622,29 @@ function sdkCacheKey(env, platform, scanFile) {
     String(scanFile ?? ""),
     env[SIDECAR_PATH_ENV] ?? "",
     env[DISABLE_LOCAL_PROBE_ENV] ?? "",
+    env[CLIENT_EXE_ENV] ?? "",
+    env[CLIENT_INSTALL_DIR_ENV] ?? "",
+    env.SystemDrive ?? "",
     env[LOCALAPPDATA_KEY] ?? "",
     env[PROGRAMFILES_KEY] ?? "",
     env[PROGRAMFILES_X86_KEY] ?? "",
   ])
 }
 
-const LOCALAPPDATA_KEY = "LOCALAPPDATA"
-const PROGRAMFILES_KEY = "PROGRAMFILES"
-const PROGRAMFILES_X86_KEY = "PROGRAMFILES(X86)"
-
 let sdkLocalCache = { key: "", at: 0, result: null }
 
+/** 五个字段全部命中即可提前退出，不再继续读完窗口 */
+function sdkFileSatisfied(result) {
+  return Boolean(
+    result.sdkVersion && result.runtimeVersion && result.inferenceUa &&
+    result.claudeCliVersion && result.codeoUa,
+  )
+}
+
 /**
- * 同步读本机 claude-sidecar.exe 的有限窗口并解析常量。
- * 5 分钟正缓存 / 30 秒负缓存、4MB 扫描窗口、64KB 流式分块、256MB 体积上限；
- * 缓存键包含 PHANTHY_SIDECAR_PATH / platform 等 env；任何异常都当「没读到」，绝不抛错或阻塞。
+ * 同步读本机 claude-sidecar.exe / phanthy-codeo.exe 的有限窗口并解析常量。
+ * 5 分钟正缓存 / 30 秒负缓存、128MB 扫描窗口、64KB 流式分块、256MB 体积上限；
+ * 缓存键包含新增 env；任何异常都当「没读到」，绝不抛错或阻塞。
  */
 export function readLocalSdkConstants({
   env = process.env,
@@ -422,10 +662,12 @@ export function readLocalSdkConstants({
   }
   let result = {}
   try {
-    const files = scanFile ? [scanFile] : sidecarCandidates(env, platform)
+    // 显式 scanFile / PHANTHY_SIDECAR_PATH 是钉住单个文件的逃生口，不再回落到其它本机二进制
+    const pinned = scanFile ? String(scanFile).trim() : String(env[SIDECAR_PATH_ENV] ?? "").trim()
+    const files = pinned ? [pinned] : sidecarCandidates(env, platform)
     let reads = 0
     for (const file of files) {
-      if (reads >= 2) break
+      if (reads >= 6) break
       let stat
       try {
         stat = fs.statSync(file)
@@ -440,24 +682,21 @@ export function readLocalSdkConstants({
         const chunk = Math.max(1024, SDK_PROBE_CHUNK_BYTES)
         const overlap = 512
         const buf = Buffer.allocUnsafe(chunk + overlap)
+        const state = createSdkScanState()
         let offset = 0
-        let local = {}
         while (offset < window) {
           const want = Math.min(chunk, window - offset)
           // 从上一段尾部 overlap 字节处开始读，保证跨块边界的常量不会被切开。
           const readAt = Math.max(0, offset - overlap)
           const got = fs.readSync(fd, buf, 0, want + overlap, readAt)
           if (got <= 0) break
-          local = { ...scanSidecarConstants(buf.subarray(0, got)), ...local }
+          absorbSdkChunk(state, buf.subarray(0, got).toString("latin1"))
           offset += want
-          if (readAt + got < window) break
-          if (local.sdkVersion && local.runtimeVersion && local.inferenceUa && local.claudeCliVersion && local.codeoUa) {
-            break
-          }
+          if (sdkFileSatisfied(finalizeSdkState(state))) break
         }
         reads += 1
-        result = { ...local, ...result }
-        if (result.sdkVersion && result.runtimeVersion && result.inferenceUa) break
+        result = { ...finalizeSdkState(state), ...result }
+        if (result.sdkVersion && result.runtimeVersion && result.inferenceUa && result.codeoUa) break
       } catch {
       } finally {
         if (fd !== null) {

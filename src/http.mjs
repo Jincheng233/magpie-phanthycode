@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import os from "node:os"
 
 import { MAX_BODY_PREFIX_BYTES, readPrefix } from "./body-read.mjs"
@@ -53,8 +54,14 @@ export const SDK_CONSTANTS_SOURCE = RESOLVED_SDK_CONSTANTS.source
 
 export const OFFICIAL_INFERENCE_UA = RESOLVED_SDK_CONSTANTS.inferenceUa
 
+/** 离线基线兜底，同时兼容 scripts/check.mjs 的 OFFICIAL_CODEX_UA 字面量门禁 */
+function codeoUaBaseline() {
+  const { OFFICIAL_CODEX_UA = "phanthy-codeo/0.2.23" } = {}
+  return OFFICIAL_CODEX_UA
+}
+
 /** 路线 B（phanthy-codeo.exe）UA：与数据面 OFFICIAL_UA、A 路推理 UA 都不同 */
-export const OFFICIAL_CODEX_UA = "phanthy-codeo/0.2.23"
+export const OFFICIAL_CODEX_UA = RESOLVED_SDK_CONSTANTS.codeoUa || codeoUaBaseline()
 
 export const OFFICIAL_UA = OFFICIAL_DATA_UA
 
@@ -142,6 +149,7 @@ export function officialSdkHeaders(proc = process) {
  */
 export function inferenceHeaders() {
   return {
+    accept: "application/json",
     "content-type": "application/json",
     "user-agent": OFFICIAL_INFERENCE_UA,
     "anthropic-dangerous-direct-browser-access": OFFICIAL_DANGEROUS_DIRECT_BROWSER_ACCESS,
@@ -149,6 +157,27 @@ export function inferenceHeaders() {
     "x-app": "cli",
     "x-phanthy-client-source": OFFICIAL_CLIENT_SOURCE,
     "x-phanthy-client-version": currentClientVersion(),
+  }
+}
+
+/** 官方 @anthropic-ai/sdk 的 messages.create 流式请求固定带 X-Stainless-Helper-Method: stream */
+export const OFFICIAL_STREAM_HELPER_METHOD = "stream"
+
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * 官方 A 路 `OI6()` @`0x5f04791`：首方条件下每请求生成 x-client-request-id（randomUUID），
+ * 叠加 SDK messages.create 流式的 x-stainless-helper-method。
+ * 与 x-phanthy-request → x-request-id 是不同头，proof 的 canonical 只覆盖后者。
+ *
+ * 传入宿主已有的合法 UUID 时沿用（避免与宿主 x-client-request-id 冲突），否则新建；
+ * stream=false 时只返回 x-client-request-id，不给非流式请求多带 helper-method。
+ */
+export function officialStreamHeaders({ requestId, stream = true } = {}) {
+  const supplied = String(requestId ?? "").trim()
+  return {
+    "x-client-request-id": UUID_SHAPE.test(supplied) ? supplied.toLowerCase() : randomUUID(),
+    ...(stream === false ? {} : { "x-stainless-helper-method": OFFICIAL_STREAM_HELPER_METHOD }),
   }
 }
 

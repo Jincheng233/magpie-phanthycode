@@ -52,6 +52,7 @@ export async function request({
   signal,
   retries,
   sleep: sleepImpl = sleep,
+  clockSkewMs = 0,
 } = {}) {
   if (typeof fetchImpl !== "function") throw new TypeError("request: fetchImpl 必须是函数")
   const url = urlOf(path)
@@ -73,8 +74,8 @@ export async function request({
       // sign 工厂可自行提供每轮新值；对象形态在重试时强制生成新 nonce 与严格递增的 timestamp
       // （同毫秒内重试也要换时间戳，避免服务端把两次重试当成同一帧重放）。
       const timestamp = attempt > 0
-        ? String(Math.max(Number(timestampNow()), Number(lastTimestamp || 0) + 1))
-        : spec?.timestamp ?? timestampNow()
+        ? String(Math.max(Number(timestampNow(Date.now, clockSkewMs)), Number(lastTimestamp || 0) + 1))
+        : spec?.timestamp ?? timestampNow(Date.now, clockSkewMs)
       lastTimestamp = timestamp
       const nonce = attempt > 0 ? randomNonce(DESKTOP_NONCE_BYTES) : spec?.nonce ?? randomNonce(DESKTOP_NONCE_BYTES)
       const idempotencyKey = String(spec?.idempotencyKey ?? "")
@@ -130,19 +131,32 @@ export async function fetchCatalog(auth, { fetchImpl, signal } = {}) {
 }
 
 export async function fetchProfile(auth, { fetchImpl, signal } = {}) {
-  return request({ path: PROFILE_PATH, auth, fetchImpl, signal, timeout: TIMEOUT.short })
+  return request({ path: PROFILE_PATH, auth, fetchImpl, signal, timeout: TIMEOUT.telemetry, family: "profile" })
 }
 
 export async function fetchUsage(auth, { fetchImpl, signal } = {}) {
-  return request({ path: USAGE_PATH, auth, fetchImpl, signal, timeout: TIMEOUT.short })
+  return request({ path: USAGE_PATH, auth, fetchImpl, signal, timeout: TIMEOUT.short, family: "qrbData" })
 }
 
 export async function fetchUsageSummary(auth, { fetchImpl, signal } = {}) {
-  return request({ path: USAGE_SUMMARY_PATH, auth, fetchImpl, signal, timeout: TIMEOUT.short })
+  return request({
+    path: USAGE_SUMMARY_PATH,
+    auth,
+    fetchImpl,
+    signal,
+    timeout: TIMEOUT.telemetry,
+    family: "usageSummary",
+  })
 }
 
 export async function fetchWallet(auth, { fetchImpl, signal, limit = 5 } = {}) {
-  return request({ path: `${WALLET_PATH}?limit=${encodeURIComponent(limit)}`, auth, fetchImpl, signal })
+  return request({
+    path: `${WALLET_PATH}?limit=${encodeURIComponent(limit)}`,
+    auth,
+    fetchImpl,
+    signal,
+    family: "qrbData",
+  })
 }
 
 /**
@@ -183,6 +197,7 @@ export async function requestInferenceToken({
     timeout: TIMEOUT.activity,
     fetchImpl,
     signal,
+    clockSkewMs,
     sign: {
       installationId: record.installationId,
       idempotencyKey: "",
@@ -203,7 +218,7 @@ export async function requestInferenceToken({
     token,
     serverTime: result?.server_time ?? "",
     body: result,
-    clockSkewMs: clockSkewMsOf({ time: result }),
+    clockSkewMs: clockSkewMsOf({ payload: result, time: result, now }),
   }
 }
 

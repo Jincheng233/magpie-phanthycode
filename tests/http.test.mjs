@@ -4,10 +4,14 @@ import { BASE_CLIENT_VERSION, dataUserAgent } from "../src/client-version.mjs"
 
 import {
   CODES,
+  OFFICIAL_CODEX_UA,
   OFFICIAL_APP_VERSION,
   OFFICIAL_INFERENCE_UA,
+  OFFICIAL_STREAM_HELPER_METHOD,
   OFFICIAL_UA,
   baseHeaders,
+  inferenceHeaders,
+  officialStreamHeaders,
   officialDeviceHeader,
   jsonResponse,
   errorResponse,
@@ -54,6 +58,28 @@ test("baseHeaders 用官方数据面 UA，只带数据面 4 头（不带版本/�
   assert.equal(overridden.accept, "text/event-stream")
   assert.equal(overridden.origin, "https://example.com")
   assert.equal(overridden["x-app"], "cli")
+})
+
+test("OFFICIAL_CODEX_UA / inferenceHeaders / officialStreamHeaders 对齐 2.56.3 实测", () => {
+  assert.equal(OFFICIAL_CODEX_UA, "phanthy-codeo/0.2.23")
+  assert.notEqual(OFFICIAL_CODEX_UA, OFFICIAL_UA)
+  const inference = inferenceHeaders()
+  assert.equal(inference.accept, "application/json", "SDK buildHeaders 固定带 Accept: application/json")
+  assert.equal(inference["content-type"], "application/json")
+
+  assert.equal(OFFICIAL_STREAM_HELPER_METHOD, "stream")
+  const stream = officialStreamHeaders()
+  assert.match(
+    stream["x-client-request-id"],
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    "首方 A 路每请求生成 x-client-request-id UUID",
+  )
+  assert.equal(stream["x-stainless-helper-method"], "stream")
+  assert.notEqual(officialStreamHeaders()["x-client-request-id"], stream["x-client-request-id"])
+
+  const hostUuid = "123e4567-e89b-42d3-a456-426614174000"
+  assert.equal(officialStreamHeaders({ requestId: `  ${hostUuid.toUpperCase()}  ` })["x-client-request-id"], hostUuid)
+  assert.deepEqual(officialStreamHeaders({ requestId: hostUuid, stream: false }), { "x-client-request-id": hostUuid })
 })
 
 test("officialDeviceHeader 可注入固定平台，IPv4 候选不滤 IP 且 cliVersion 固定 2.1.92", () => {

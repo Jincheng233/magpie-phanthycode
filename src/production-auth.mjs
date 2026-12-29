@@ -72,6 +72,19 @@ export function inferenceTokenPayload(token) {
 /** 官方 `xnr=60000`：推理票到期前 60 秒就预换，避免边界 403 */
 export const INFERENCE_TOKEN_REFRESH_LEAD_MS = 60_000
 
+const CLOCK_SKEW_LIMIT_MS = 300_000
+
+function safeSkewOf(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && Math.abs(n) <= CLOCK_SKEW_LIMIT_MS ? Math.trunc(n) : 0
+}
+
+function persistedSkewOf(clockSkewMs, body, now) {
+  const n = Number(clockSkewMs)
+  if (Number.isFinite(n) && Math.abs(n) <= CLOCK_SKEW_LIMIT_MS) return Math.trunc(n)
+  return clockSkewMsOf({ payload: body, time: body, now })
+}
+
 /**
  * 桌面会话证明自检，对齐官方 `g2i()` / `l4i()` 的 reason 枚举：
  * proof_version_mismatch / key_mismatch / exp_missing / clock_skew / expired / malformed / not_issued。
@@ -88,12 +101,23 @@ export function desktopSessionState(record, { now = Date.now, clockSkewMs = 0, s
   }
   const exp = Number(payload.exp)
   if (!Number.isFinite(exp) || exp <= 0) return { state: "invalid", everValid: true, reason: "exp_missing" }
-  const skew = clockSkewMs || clockSkewMsOf({ payload, time: serverTime })
+  // 显式入参 > 落盘偏移 > 直接传来的 server_time，保证落盘/回读口径一致
+  const explicitSkew = safeSkewOf(clockSkewMs)
+  const savedSkew = safeSkewOf(record?.clockSkewMs)
+  const skew = explicitSkew !== 0
+    ? explicitSkew
+    : savedSkew !== 0
+      ? savedSkew
+      : clockSkewMsOf({ payload, time: serverTime, now })
+  const local = Number(typeof now === "function" ? now() : now)
   const expiresAt = exp * 1000
-  const current = Number(now()) - skew
-  if (expiresAt > current) return { state: "active", everValid: true, reason: "", clockSkewMs: skew, expiresAt }
-  if (Math.abs(expiresAt - current) <= 300_000) {
-    return { state: "active", everValid: true, reason: "clock_skew", clockSkewMs: skew, expiresAt }
+  const current = local - skew
+  // 官方 `g2i()` / `l4i()` 以 `Date.now() - Pii.clockSkewMs < n.exp * 1000` 为准：
+  // 校正后仍有效才 active；只有靠 skew 校正才未过期则报 clock_skew。
+  // 不再在 current 上叠加 ±5min 容差（那是 skew 上限而非服务端宽限），避免误判失效令牌。
+  if (expiresAt > current) {
+    const reason = skew !== 0 && expiresAt <= local ? "clock_skew" : ""
+    return { state: "active", everValid: true, reason, clockSkewMs: skew, expiresAt }
   }
   return { state: "expired", everValid: true, reason: "expired", clockSkewMs: skew, expiresAt }
 }
@@ -258,7 +282,7 @@ async function ensureInstallationReadyUnlocked({ key, auth, fetchImpl, now, forc
 
   if (!record.inferenceToken || force || isInferenceTokenExpired(record, { now })) {
     assertInferencePublicKeyStable(key, record.inferencePublicKey, "推理令牌签发")
-    const { token, serverTime, clockSkewMs } = await requestInferenceToken({
+    const { token, serverTime, clockSkewMs, body } = await requestInferenceToken({
       auth,
       account: key,
       record,
@@ -272,9 +296,7 @@ async function ensureInstallationReadyUnlocked({ key, auth, fetchImpl, now, forc
       inferenceToken: token,
       inferenceTokenAt: now(),
       inferenceTokenServerTime: serverTime ?? "",
-      clockSkewMs: Number.isFinite(Number(clockSkewMs))
-        ? Number(clockSkewMs)
-        : Number(record?.clockSkewMs) || 0,
+      clockSkewMs: persistedSkewOf(clockSkewMs, body, now),
     }, "推理令牌签发")
   }
 
@@ -298,7 +320,7 @@ export async function refreshInferenceToken({
 async function refreshInferenceTokenUnlocked({ key, auth, fetchImpl, now, signal }) {
   const { record } = ensureInstallation({ account: key, now })
   assertInferencePublicKeyStable(key, record.inferencePublicKey, "推理令牌刷新")
-  const { token, serverTime, clockSkewMs } = await requestInferenceToken({
+  const { token, serverTime, clockSkewMs, body } = await requestInferenceToken({
     auth,
     account: key,
     record,
@@ -312,9 +334,7 @@ async function refreshInferenceTokenUnlocked({ key, auth, fetchImpl, now, signal
     inferenceToken: token,
     inferenceTokenAt: now(),
     inferenceTokenServerTime: serverTime ?? "",
-    clockSkewMs: Number.isFinite(Number(clockSkewMs))
-      ? Number(clockSkewMs)
-      : Number(record?.clockSkewMs) || 0,
+    clockSkewMs: persistedSkewOf(clockSkewMs, body, now),
   }, "推理令牌刷新")
 }
 

@@ -1,7 +1,5 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { BASE_CLIENT_VERSION, dataUserAgent } from "../src/client-version.mjs"
-
 import { BASE } from "../src/context.mjs"
 import {
   AUTHORIZE_PATH,
@@ -9,6 +7,8 @@ import {
   DEFAULT_REFRESH_EXPIRES_IN,
   OAuthError,
   SCOPES,
+  TOKEN_CODE_TIMEOUT_MS,
+  TOKEN_REFRESH_TIMEOUT_MS,
   TOKEN_PATH,
   authorizationCodeForm,
   buildAuthorizeUrl,
@@ -33,7 +33,7 @@ function recorder(response) {
   return { calls, fetchImpl }
 }
 
-test("授权地址：client_id / PKCE / scope / state / redirect_uri 全在 query 里", () => {
+test("授权地址：query 参数顺序对齐官方 client_id, response_type, redirect_uri, scope, code_challenge, code_challenge_method, state", () => {
   const url = new URL(
     buildAuthorizeUrl({
       redirectUri: "http://127.0.0.1:51234/oauth/callback",
@@ -43,6 +43,10 @@ test("授权地址：client_id / PKCE / scope / state / redirect_uri 全在 quer
   )
   assert.equal(`${url.origin}${url.pathname}`, `${BASE}${AUTHORIZE_PATH}`)
   const q = url.searchParams
+  assert.deepEqual([...q.keys()], [
+    "client_id", "response_type", "redirect_uri", "scope",
+    "code_challenge", "code_challenge_method", "state",
+  ])
   assert.equal(q.get("response_type"), "code")
   assert.equal(q.get("client_id"), CLIENT_ID)
   assert.equal(q.get("client_id"), "phanthy-code-cli")
@@ -75,30 +79,43 @@ test("换票表单字段与官方一致（form-urlencoded，不是 JSON）", () 
   assert.equal(form.get("redirect_uri"), "http://127.0.0.1:1/oauth/callback")
 })
 
-test("换票：POST 到 /oauth/token，authorization_code 用 form，响应归一成凭据", async () => {
+test("换票：POST 到 /oauth/token，authorization_code 仅 Content-Type（20s、不显式发 UA）", async () => {
   const { calls, fetchImpl } = recorder(
     jsonResponse({ access_token: "access-test", refresh_token: "refresh-test", expires_in: 1800, scope: "user:inference" }),
   )
   const before = Date.now()
-  const token = await exchangeAuthorizationCode({
-    code: "code-test",
-    state: "state-test",
-    codeVerifier: "verifier-test",
-    redirectUri: "http://127.0.0.1:1/oauth/callback",
-    fetchImpl,
-  })
+  const originalTimeout = AbortSignal.timeout
+  const captured = []
+  let token
+  try {
+    AbortSignal.timeout = (ms) => {
+      captured.push(ms)
+      return originalTimeout.call(AbortSignal, 1000)
+    }
+    token = await exchangeAuthorizationCode({
+      code: "code-test",
+      state: "state-test",
+      codeVerifier: "verifier-test",
+      redirectUri: "http://127.0.0.1:1/oauth/callback",
+      fetchImpl,
+    })
+  } finally {
+    AbortSignal.timeout = originalTimeout
+  }
 
   assert.equal(calls.length, 1)
   assert.equal(calls[0].url, `${BASE}${TOKEN_PATH}`)
   assert.equal(calls[0].init.method, "POST")
   assert.equal(calls[0].init.redirect, "manual")
-  assert.match(String(calls[0].init.headers["content-type"]), /application\/x-www-form-urlencoded/)
-  assert.equal(calls[0].init.headers.accept, "application/json")
-  assert.equal(calls[0].init.headers["user-agent"], dataUserAgent(BASE_CLIENT_VERSION))
-  // 官方 2.56.3 的 code 换票只带 Content-Type（报告 6.1 #6），不套账号面/推理面全家桶
+  assert.deepEqual(calls[0].init.headers, { "content-type": "application/x-www-form-urlencoded" })
+  // 官方 2.56.3 的 code 换票只带 Content-Type，不显式发 UA/accept/Authorization
+  assert.equal(calls[0].init.headers["user-agent"], undefined)
+  assert.equal(calls[0].init.headers.accept, undefined)
+  assert.equal(calls[0].init.headers["authorization"], undefined)
   assert.equal(calls[0].init.headers["x-app"], undefined)
   assert.equal(calls[0].init.headers["x-phanthy-client-version"], undefined)
   assert.equal(calls[0].init.headers["x-phanthy-cli-device"], undefined)
+  assert.deepEqual(captured, [TOKEN_CODE_TIMEOUT_MS], "code 换票超时 20s")
   assert.match(String(calls[0].init.body), /grant_type=authorization_code/)
   assert.match(String(calls[0].init.body), /code_verifier=verifier-test/)
 
@@ -108,26 +125,33 @@ test("换票：POST 到 /oauth/token，authorization_code 用 form，响应归�
   assert.ok(token.expires >= before + 1800 * 1000)
 })
 
-test("续期：grant_type=refresh_token 用 JSON；响应没有新 refresh 时拒绝（missing_refresh_token）", async () => {
+test("续期：grant_type=refresh_token 用 JSON（Content-Type + Accept、8s、无 UA），响应没有新 refresh 时沿用旧 refresh", async () => {
   const { calls, fetchImpl } = recorder(() =>
     jsonResponse({ access_token: "access-without-refresh" }),
   )
-  await assert.rejects(
-    () => refreshAccessToken({ refreshToken: "refresh-test", fetchImpl }),
-    (error) => {
-      assert.ok(error instanceof OAuthError)
-      assert.equal(error.code, "missing_refresh_token", "官方要求 access_token 与 refresh_token 均非空（报告 2.2/6.2）")
-      assert.match(error.message, /没有 refresh_token/)
-      return true
-    },
-  )
+  const originalTimeout = AbortSignal.timeout
+  const captured = []
+  let token
+  try {
+    AbortSignal.timeout = (ms) => {
+      captured.push(ms)
+      return originalTimeout.call(AbortSignal, 1000)
+    }
+    token = await refreshAccessToken({ refreshToken: "refresh-test", fetchImpl })
+  } finally {
+    AbortSignal.timeout = originalTimeout
+  }
 
   assert.equal(calls.length, 1)
   assert.equal(calls[0].url, `${BASE}${TOKEN_PATH}`)
   assert.equal(calls[0].init.method, "POST")
-  assert.equal(calls[0].init.headers["content-type"], "application/json")
-  assert.equal(calls[0].init.headers.accept, "application/json")
-  assert.equal(calls[0].init.headers["user-agent"], dataUserAgent(BASE_CLIENT_VERSION))
+  assert.deepEqual(calls[0].init.headers, {
+    "content-type": "application/json",
+    accept: "application/json",
+  })
+  assert.equal(calls[0].init.headers["user-agent"], undefined)
+  assert.equal(calls[0].init.headers["authorization"], undefined)
+  assert.deepEqual(captured, [TOKEN_REFRESH_TIMEOUT_MS], "refresh 超时 8s")
   assert.equal(calls[0].init.redirect, "manual", "续期同样不许自动跟随 3xx")
   assert.deepEqual(JSON.parse(String(calls[0].init.body)), {
     grant_type: "refresh_token",
@@ -136,16 +160,27 @@ test("续期：grant_type=refresh_token 用 JSON；响应没有新 refresh 时�
     scope: SCOPES.join(" "),
   })
   assert.deepEqual(refreshBody({ refreshToken: "refresh-test" }), JSON.parse(String(calls[0].init.body)))
+  assert.equal(token.access, "access-without-refresh")
+  assert.equal(token.refresh, "refresh-test", "官方 refresh 响应可能不回新 refresh，沿用旧票")
 
   const ok = recorder(
     jsonResponse({ access_token: "access-rotated", refresh_token: "refresh-rotated" }),
   )
   const before = Date.now()
-  const token = await refreshAccessToken({ refreshToken: "refresh-test", fetchImpl: ok.fetchImpl })
-  assert.equal(token.access, "access-rotated")
-  assert.equal(token.refresh, "refresh-rotated")
-  assert.equal(token.expiresIn, DEFAULT_REFRESH_EXPIRES_IN, "官方续期缺省 expires_in 按 3600s（报告 2.3）")
-  assert.ok(token.expires >= before + DEFAULT_REFRESH_EXPIRES_IN * 1000)
+  const rotated = await refreshAccessToken({ refreshToken: "refresh-test", fetchImpl: ok.fetchImpl })
+  assert.equal(rotated.access, "access-rotated")
+  assert.equal(rotated.refresh, "refresh-rotated")
+  assert.equal(rotated.expiresIn, DEFAULT_REFRESH_EXPIRES_IN, "官方续期缺省 expires_in 按 3600s（报告 2.3）")
+  assert.ok(rotated.expires >= before + DEFAULT_REFRESH_EXPIRES_IN * 1000)
+})
+
+test("parseTokenResponse：仅 authorization_code 模式强制 refresh_token", () => {
+  assert.throws(
+    () => parseTokenResponse({ access_token: "a" }, { requireRefreshToken: true }),
+    (error) => error instanceof OAuthError && error.code === "missing_refresh_token",
+  )
+  assert.equal(parseTokenResponse({ access_token: "a" }).refresh, "")
+  assert.equal(parseTokenResponse({ access_token: "a" }, { fallbackRefresh: "old-r" }).refresh, "old-r")
 })
 
 test("换票失败：非 2xx 变成 OAuthError，带 status 与 error code", async () => {

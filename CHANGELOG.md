@@ -1,5 +1,49 @@
 # 更新记录
 
+## 1.0.9 — 2026-12-30
+
+按 2.56.3 官方安装包明文 JS 与本机 sidecar 实测修正 1.0.8 残留的防封接线与本地探针缺陷。
+门槛：`npm test` **829/829 全过**；`scripts/check.mjs` **65 项全过**；`check-ua.mjs` /
+`check-error-codes.mjs` / `check-docs.mjs` / `contract-diff.mjs --constants-only` 全绿；
+`check-maintenance.mjs` 无阻断项。
+
+### 推理恢复与熔断
+
+- **403→401 组合路径公钥同步**（`index.mjs`）：403 换票成功后同步 `installation` / `skew` /
+  `currentToken`；401 重签前校验票内 `inference_public_key` 与安装记录一致，失配时先换匹配票再重签。
+  新增 `inferenceKeyMatchesToken` / `matchingInferenceInstallation` 与对应回归用例。
+- **终局封禁熔断全覆盖**（`index.mjs`）：`backgroundFetchFor` / `fireTelemetryOnce` / `fireProductEvent` /
+  `provider.models` / `authorize.callback` / `warmDevice` / `harvestInviteCode` 统一 `assertNotHalted`；
+  `usage()` 被动调用不再触发设备注册，只有用户主动刷新才 `warmDevice`。
+- **默认 403 换票预算对齐官方 `lnr=45000`**（`index.mjs`）：改用总时长截止判定、退避钳到剩余预算，
+  默认 20s 冷却 / 45s 预算可换满 3 次票（上限 mnr=4），不再依赖测试 env 缩短冷却。
+- **推理 A 路官方头**（`index.mjs` / `src/http.mjs`）：每请求 UUID `x-client-request-id`
+  （宿主合法 UUID 沿用）、固定 `accept: application/json`、流式补 `X-Stainless-Helper-Method: stream`；
+  保持 `HOST_HEADER_PREFIXES_TO_DROP` 与 `SESSION_ID` 会话头契约不变。
+
+### 本地探针、头集与产品事件
+
+- **本机 sidecar 全量扫描**（`src/client-version.mjs`）：扫描窗口 4MB → 128MB、跨 64KB 块累积解析，
+  支持打包后的短变量名字面量、runtime 从 `nodejs.org/download/release/v24.3.0/` 提取、UA 模板拼接；
+  同时枚举 `claude-sidecar.exe` / `phanthy-codeo.exe`，钉住单文件时不回落到其它二进制。
+  `resolveClientVersion()` / `resolveSdkConstants()` 本机实测均为 `source:"local"`（首次 ~265ms，缓存 5min）。
+- **客户端安装目录发现**（`src/client-version.mjs`）：新增卸载项 / App Paths / `PhanthyWork` 注册表只读查询、
+  env 覆盖与盘符候选，缓存键同步纳入新增 env。
+- **端点细分家族接线**（`src/api.mjs` / `src/phanthy-api.mjs` / `src/http.mjs`）：新增 `qrbData` /
+  `catalogNoCache` / `profile` / `usageSummary` / `tokenCode` / `tokenRefresh` / `telemetry` / `localEvents`
+  与便捷函数；`fetchUsage` / `fetchWallet` 走 `qrbData`，`fetchProfile` / `fetchUsageSummary` 走
+  `profile` / `usageSummary` 且 8s 超时；`catalog` 2 头与 `signed` 8 头契约保持不变。
+- **产品事件官方信封**（`src/product-events.mjs`）：单事件字段 `event` → `event_name`，
+  按官方 `{event_name, properties, occurred_at, dedupe_key}` 信封与云端直发头集发送，上限 64KiB。
+- **时钟与 OAuth 加固**（`src/clock-skew.mjs` / `src/oauth.mjs` / `src/production-auth.mjs`）：
+  ISO 时间解析、403/401 轮换与公钥失配防护、错误码与超时一致性。
+
+### 测试与门禁
+
+- 新增 `tests/local-probe.test.mjs`、`tests/product-events.test.mjs`、`tests/clock-skew-iso.test.mjs`；
+  `tests/anti-ban-wiring.test.mjs` 增补 6 条组合路径 / 熔断 / 预算 / 官方头回归；
+  `tests/invite-mode.test.mjs` 同步 `event_name` 契约。
+
 ## 1.0.8 — 2026-12-29
 
 按官方安装包明文 JS 与本机 sidecar 自解析结果补齐防封接线，核心是把推理侧 403/401 恢复、终局封禁熔断、

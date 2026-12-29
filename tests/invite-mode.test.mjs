@@ -731,7 +731,7 @@ test("整个登录流程没有任何 referrals 写端点（bind / code / me / re
     "整个流程只允许这四类请求：分享页 GET（匿名）、换票 POST、profile GET、login_succeeded 埋点",
   )
   const eventCall = fetchImpl.calls.find((c) => new URL(c.url).pathname === PRODUCT_EVENTS_PATH)
-  assert.equal(JSON.parse(String(eventCall.init.body)).events[0].event, "login_succeeded")
+  assert.equal(JSON.parse(String(eventCall.init.body)).events[0].event_name, "login_succeeded")
   const shareCall = fetchImpl.shareCalls()[0]
   assert.equal(shareCall.init.headers.authorization, undefined)
   assert.equal(Object.keys(shareCall.init.headers).some((k) => /^x-desktop-/i.test(k)), false)

@@ -165,6 +165,7 @@ test("http.mjs 的版本同源：数据面 UA 与推理面版本头用 OFFICIAL_
   const inference = inferenceHeaders()
   assert.equal(inference["user-agent"], OFFICIAL_INFERENCE_UA)
   assert.equal(inference["x-phanthy-client-version"], OFFICIAL_APP_VERSION)
+  assert.equal(inference.accept, "application/json")
 
   const device = JSON.parse(Buffer.from(officialDeviceHeader(), "base64url").toString("utf8"))
   assert.equal(device.cliVersion, "2.1.92", "设备头里的 cliVersion 是 Claude CLI 版本，不是桌面端版本")

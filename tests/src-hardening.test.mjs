@@ -91,6 +91,24 @@ test("headersFor：data 保留 5 头；catalog 只有 2 头；signed 只发 extr
   assert.throws(() => headersFor(AUTH, {}, { family: "bogus" }), TypeError)
 })
 
+test("headersFor 细分端点族：qrbData / profile / usageSummary / catalogNoCache / tokenCode / tokenRefresh / telemetry", () => {
+  const qrb = headersFor(AUTH, {}, { family: "qrbData" })
+  assert.deepEqual(sorted(qrb), ["accept", "authorization", "content-type", "user-agent", "x-phanthy-client-source"])
+  assert.equal(qrb["x-app"], undefined)
+
+  for (const family of ["profile", "usageSummary"]) {
+    assert.deepEqual(sorted(headersFor(AUTH, {}, { family })), ["accept", "authorization"])
+  }
+
+  assert.deepEqual(sorted(headersFor(AUTH, {}, { family: "catalogNoCache" })), [
+    "accept", "authorization", "cache-control",
+  ])
+  assert.deepEqual(sorted(headersFor(AUTH, {}, { family: "tokenCode" })), ["content-type"])
+  assert.deepEqual(sorted(headersFor(AUTH, {}, { family: "tokenRefresh" })), ["accept", "content-type"])
+  assert.deepEqual(sorted(headersFor(AUTH, {}, { family: "telemetry" })), ["authorization", "content-type"])
+  assert.deepEqual(sorted(headersFor({}, {}, { family: "telemetry" })), ["content-type"])
+})
+
 test("fetchCatalog：官方模型目录只发 authorization + accept 2 头", async () => {
   const calls = []
   const fetchImpl = async (url, init) => {
@@ -278,6 +296,7 @@ test("officialCodeoDeviceHeader：12 字段 TZo() 形态，含 hostname/username
 
 test("assertNoPersonaMixing：允许纯 A / 纯 B，拦截 12 字段头与 A 证明/Stainless 混搭", () => {
   assert.equal(PERSONA_A_HEADERS.includes("x-phanthy-proof-signature"), true)
+  assert.equal(PERSONA_A_HEADERS.includes("x-stainless-helper-method"), true)
   assert.equal(PERSONA_B_HEADERS.includes("x-phanthy-cli-device"), true)
   const bDevice = officialCodeoDeviceHeader({ interfaces: {}, now: () => 1 })
   const aDevice = officialDeviceHeader({ interfaces: {}, clientVersion: "2.1.92" })
