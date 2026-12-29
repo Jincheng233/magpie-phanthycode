@@ -196,6 +196,17 @@ export function createDailyActivity({
     if (!sign) return { outcome: "inactive", reason: "device_not_registered", rewards: null }
     try {
       const res = await request({ path: rewardsPath(), method: "GET", auth, sign })
+      // HTTP 错误不能被吞成 ok：401/403/5xx 必须如实上报 status，否则调用方会把错误体
+      // 当成「未签到且可领」继续发 claim，或把整条活动行静默丢掉。
+      if (Number(res.status) >= 400) {
+        return {
+          outcome: "failed",
+          status: Number(res.status),
+          reason: "http_error",
+          message: String(res.body?.error?.message ?? res.body?.message ?? `HTTP ${res.status}`),
+          rewards: null,
+        }
+      }
       const rewards = readRewards(res.body)
       return { outcome: "ok", rewards, status: res.status }
     } catch (error) {
@@ -211,6 +222,34 @@ export function createDailyActivity({
 
     return flight.run(localSign.idempotencyKey, async () => {
       const before = await status(auth, installation)
+      // 内部 before 是唯一资格门：状态读取失败（401/403/5xx）时绝不继续发 claim，
+      // 否则错误体会被当成「未签到且可领」。错误走 failed 出口，保留上游 status。
+      if (before.outcome !== "ok") {
+        return {
+          outcome: "failed",
+          status: Number(before.status) || 0,
+          reason: before.reason || "activity_unavailable",
+          message: before.message || "活动状态不可用",
+        }
+      }
+      // 官方 activityStore 资格门（与状态读取同源，只判一次，不再在调用方重复）：
+      // reward_status / feature_flags.daily_enabled / daily.status 明确不可领时不发 POST。
+      const gate = dailyEligibilityOf(before.rewards, { now, offsetMinutes })
+      if (!gate.eligible) {
+        if (gate.reason === "already_claimed") {
+          const reward = dailyLoginReward(before.rewards, { now, offsetMinutes })
+          const credit = Number(reward?.points ?? reward?.credit ?? 0)
+          const streak = dailyLoginStreak(before.rewards, { now, offsetMinutes })
+          return {
+            outcome: "done",
+            credit,
+            streak,
+            dayKey: before.rewards.serverDate || localDayKey,
+            message: "今日已签到",
+          }
+        }
+        return { outcome: "failed", message: `签到失败：今日不可领取（${gate.reason}）` }
+      }
       const dayKey = before?.rewards?.serverDate || localDayKey
       const sign = dayKey === localDayKey
         ? localSign

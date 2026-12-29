@@ -55,6 +55,50 @@ export function dailyBudgetFor(name) {
   return Number.isFinite(cap) ? cap : 0
 }
 
+/** 进程内日预算计数：key = `${事件名}:${UTC 日期}:${账号}`，跨天 / 跨账号自动失效。 */
+const budgetCounts = new Map()
+
+/** 按账号隔离日预算：不同账号各自享有当日档位，避免跨账号互相挤占。 */
+function accountKeyOf(auth) {
+  const token = String(auth?.access || auth?.token || auth?.key || "").trim()
+  return token ? `t:${token}` : "anonymous"
+}
+
+function budgetDayKey(now) {
+  const at = Number(now())
+  const date = new Date(Number.isFinite(at) && at > 0 ? at : Date.now())
+  return date.toISOString().slice(0, 10)
+}
+
+function budgetEntryKey(name, day, accountKey) {
+  return `${String(name ?? "")}:${day}:${accountKey}`
+}
+
+/** 读取某事件当日已用计数与上限（不修改状态） */
+export function productEventBudgetState(name, { now = Date.now, accountKey = "anonymous" } = {}) {
+  const cap = dailyBudgetFor(name)
+  const day = budgetDayKey(now)
+  const key = budgetEntryKey(name, day, accountKey)
+  return { cap, day, key, count: budgetCounts.get(key) ?? 0 }
+}
+
+/**
+ * 消费一次日预算：未超限则计数 +1 并放行；超限或该事件无预算档（cap=0）则拒绝。
+ * 保持 fail-silent：只返回结构化结果，绝不抛错。
+ */
+export function consumeProductEventBudget(name, { now = Date.now, accountKey = "anonymous" } = {}) {
+  const { cap, key, count } = productEventBudgetState(name, { now, accountKey })
+  if (cap <= 0) return { allowed: false, reason: "no_budget" }
+  if (count >= cap) return { allowed: false, reason: "budget_exceeded" }
+  budgetCounts.set(key, count + 1)
+  return { allowed: true }
+}
+
+/** 测试用：清空日预算计数 */
+export function resetProductEventBudget() {
+  budgetCounts.clear()
+}
+
 export function productEventsEnabled(env = process.env) {
   return String(env.PHANTHY_DISABLE_PRODUCT_EVENTS ?? "") !== "1"
 }
@@ -188,6 +232,10 @@ export async function sendProductEvent(
   const { token, payload } = buildProductEventPayload(name, { auth, detail, now, sessionId })
   const body = JSON.stringify(buildProductEventsEnvelope([payload]))
   if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BYTES) return { sent: false, reason: "too_large" }
+
+  // 日预算真正落地：超限静默丢弃（fail-silent），不重试、不抛错、不阻塞主流程。
+  const budget = consumeProductEventBudget(name, { now, accountKey: accountKeyOf(auth) })
+  if (!budget.allowed) return { sent: false, reason: budget.reason }
 
   const url = trustedUrlOf(PRODUCT_EVENTS_PATH, { base: BASE }).toString()
   const headers = telemetryHeaders(token ? { access: token } : {})

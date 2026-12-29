@@ -12,6 +12,18 @@ export const DEFAULT_MAX_CALLS = 12
 export function createOutboundBudget({ windowMs = DEFAULT_WINDOW_MS, maxCalls = DEFAULT_MAX_CALLS, now = Date.now } = {}) {
   const hits = new Map()
   let lastSweep = Number(now())
+  let lastClock = Number(now())
+
+  /**
+   * 时钟回拨钳制：系统时间回拨时 clock() 可能返回比已记录时间戳更小的值，
+   * 若不钳制，未来时间戳永不过期、预算永不释放。这里把当前时间钳到「不早于上次」，
+   * 保证滑动窗口单调推进。
+   */
+  function clampClock(current) {
+    if (current < lastClock) return lastClock
+    lastClock = current
+    return current
+  }
 
   function sweep(current) {
     if (current - lastSweep < windowMs) return
@@ -36,7 +48,7 @@ export function createOutboundBudget({ windowMs = DEFAULT_WINDOW_MS, maxCalls = 
   return {
     /** 允许一次后台出站则返回 true；超预算返回 false（调用方跳过本次即可） */
     allow(key, { now: clock = now, limit = maxCalls } = {}) {
-      const current = Number(clock())
+      const current = clampClock(Number(clock()))
       sweep(current)
       const k = String(key ?? "")
       const times = prune(k, current)
@@ -46,7 +58,7 @@ export function createOutboundBudget({ windowMs = DEFAULT_WINDOW_MS, maxCalls = 
       return true
     },
     remaining(key, { now: clock = now, limit = maxCalls } = {}) {
-      const current = Number(clock())
+      const current = clampClock(Number(clock()))
       sweep(current)
       return Math.max(0, limit - prune(String(key ?? ""), current).length)
     },

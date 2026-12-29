@@ -388,5 +388,7 @@ console.log(
   ),
 )
 
-const failed = !tagged || (ALSO_NPM && !published)
+// 失败条件：tag 没打上；--npm 但没发布成功；或在「有 token 且没交给 workflow」的情况下
+// Release 没建成功（released 仍为 false）。没有 token 时交给手工建，不算失败。
+const failed = !tagged || (ALSO_NPM && !published) || (!released && Boolean(token) && !hasReleaseWorkflow)
 process.exit(failed ? 1 : 0)

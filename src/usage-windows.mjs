@@ -32,16 +32,21 @@ export async function buildUsageReport({
   key = "",
   walletCache = null,
   summaryCache = null,
+  signal,
 } = {}) {
   const cacheKey = String(key ?? "")
+  // signal 透传到底层 fetch：外层 usageCache.readSWR 的 10s 超时只在外层等待，
+  // 不传给 fetchWallet/fetchUsageSummary 的话，超时后这两个上游请求仍在跑。
+  // 合成一个带超时的 signal，让底层请求真正可取消。
+  const upstreamSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000)
   const walletTask =
     walletCache && cacheKey
-      ? walletCache.readSWR(cacheKey, () => fetchWallet(auth, { fetchImpl }), { timeoutMs: 10_000 })
-      : fetchWallet(auth, { fetchImpl })
+      ? walletCache.readSWR(cacheKey, () => fetchWallet(auth, { fetchImpl, signal: upstreamSignal }), { timeoutMs: 10_000 })
+      : fetchWallet(auth, { fetchImpl, signal: upstreamSignal })
   const summaryTask =
     summaryCache && cacheKey
-      ? summaryCache.readSWR(cacheKey, () => fetchUsageSummary(auth, { fetchImpl }), { timeoutMs: 10_000 })
-      : fetchUsageSummary(auth, { fetchImpl })
+      ? summaryCache.readSWR(cacheKey, () => fetchUsageSummary(auth, { fetchImpl, signal: upstreamSignal }), { timeoutMs: 10_000 })
+      : fetchUsageSummary(auth, { fetchImpl, signal: upstreamSignal })
 
   const [walletResult, summaryResult] = await Promise.allSettled([walletTask, summaryTask])
 

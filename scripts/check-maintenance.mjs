@@ -57,7 +57,7 @@ const changedSince = (() => {
   const committed = lastTag
     ? (git(["diff", "--name-only", `${lastTag}..HEAD`]) ?? "").split("\n").filter(Boolean)
     : []
-  const dirty = (git(["status", "--porcelain"]) ?? "")
+  const dirty = (git(["-c", "core.quotepath=false", "status", "--porcelain"]) ?? "")
     .split("\n")
     .map((l) => l.slice(3).trim())
     .filter(Boolean)
@@ -77,8 +77,9 @@ if (changedSince.length > 0) {
 
 const changelog = existsSync(join(ROOT, "CHANGELOG.md")) ? readFileSync(join(ROOT, "CHANGELOG.md"), "utf8") : ""
 const escapedVersion = String(version).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-// 与 check.mjs 的 changelogVersionPattern 保持同一严格标题正则：正文里出现版本号不算章节
-ok(new RegExp(`^[ \\t]{0,3}#{1,6}[ \\t]+${escapedVersion}(?![0-9A-Za-z.+-])`, "m").test(changelog),
+// 与 check.mjs 的 changelogVersionPattern 保持同一严格标题正则：正文里出现版本号不算章节。
+// 同时与 release.yml 的 awk 口径一致：允许 v 前缀 / 多空格 / ##·###。
+ok(new RegExp(`^[ \\t]{0,3}#{1,6}[ \\t]+v?${escapedVersion}(?![0-9A-Za-z.+-])`, "m").test(changelog),
    `CHANGELOG 有 ${version} 这一节`,
    "没有更新日志 ⇒ 用户不知道升上去改了什么，出问题也没法回滚到「哪个版本是好的」",
    `在 CHANGELOG.md 顶部加「## ${version} — <日期>」一节`)
@@ -111,7 +112,8 @@ function allTags() {
 
 function changelogVersions() {
   const out = []
-  const re = /^##\s+v?(\d+\.\d+\.\d+)/gm
+  // 与 release.yml 的 awk 抽取口径一致：^#{2,4}[ \t]+v?<ver>，后继字符不能是版本字符
+  const re = /^#{2,4}[ \t]+v?(\d+\.\d+\.\d+)(?![0-9A-Za-z.+-])/gm
   let m
   while ((m = re.exec(changelog))) out.push(m[1])
   return out

@@ -228,7 +228,8 @@ export function buildRegistrationRequest({
     headers: {
       "content-type": "application/json",
       accept: "application/json",
-      authorization: `Bearer ${String(accessToken ?? "")}`,
+      // 缺 accessToken 时绝不写 `authorization: "Bearer "`（违反 api.mjs 的空 Bearer 不变式）。
+      ...(String(accessToken ?? "").trim() ? { authorization: `Bearer ${String(accessToken).trim()}` } : {}),
       "x-desktop-installation-id": record.installationId,
       "x-desktop-timestamp": timestamp,
       "x-desktop-nonce": nonceValue,

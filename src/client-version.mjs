@@ -62,6 +62,13 @@ export const SIDECAR_PATH_ENV = "PHANTHY_SIDECAR_PATH"
  */
 export const SIDECAR_SCAN_WINDOW_BYTES = 128 * 1024 * 1024
 export const MAX_SIDECAR_SIZE_BYTES = 256 * 1024 * 1024
+/**
+ * 启动期扫描的文件数上限。官方安装包把常量分散在 claude-sidecar.exe（sdk / runtime /
+ * claude-cli / inference UA）与 phanthy-codeo.exe（codeo UA）两个二进制里，因此至少需要
+ * 扫这两个文件才能在不降精度的前提下拿全 5 个字段；旧实现最多扫 6 个文件 ×128MB，
+ * 启动开销随候选数线性放大。这里收敛为「1 文件 1 窗口、最多 2 个文件」。
+ */
+export const MAX_SIDECAR_SCAN_FILES = 2
 export const SDK_PROBE_TTL_MS = 5 * 60_000
 export const SDK_PROBE_CHUNK_BYTES = 64 * 1024
 export const SDK_PROBE_NEGATIVE_TTL_MS = 30_000
@@ -200,6 +207,27 @@ const PROGRAMFILES_X86_KEY = "PROGRAMFILES(X86)"
 const CLIENT_EXE_NAMES = ["PhanthyWork.exe", "PhanthyCode.exe"]
 const PHANTHY_NAME_RE = /phanthy/i
 
+/**
+ * 本机 reg.exe 的输出按系统 OEM 码页编码（中文系统为 GBK/cp936），不是 UTF-8。
+ * 用 UTF-8 解码会把多字节路径解成 U+FFFD，导致「路径过了盘符校验但实际不存在」，
+ * 版本探测静默回落基线。这里按 OEM 码页解码：优先 cp936，回落 gbk / gb18030，
+ * 最后兜底 latin1（单字节码页，绝不抛错）。
+ */
+function decodeRegOutput(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return ""
+  for (const label of ["cp936", "gbk", "gb18030"]) {
+    try {
+      return new TextDecoder(label).decode(buf)
+    } catch {
+      // 当前运行时未内建该码页标签，试下一个
+    }
+  }
+  return buf.toString("latin1")
+}
+
+/** 供测试与复用：按 OEM 码页解码 reg 输出（导出以便回归用例直接断言 GBK 路径不产生 U+FFFD） */
+export { decodeRegOutput }
+
 /** Windows 注册表查询（零网络、有超时、任何失败静默吞掉） */
 function regQueryLines(key, filter) {
   try {
@@ -207,23 +235,23 @@ function regQueryLines(key, filter) {
     if (filter) args.push("/f", filter)
     args.push("/s")
     const out = execFileSync("reg.exe", args, {
-      encoding: "utf8",
+      encoding: "buffer",
       timeout: 2000,
       windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
     })
-    return String(out).split(/\r?\n/)
+    return decodeRegOutput(out).split(/\r?\n/)
   } catch {
     return []
   }
 }
 
-function cleanWindowsPath(value) {
+export function cleanWindowsPath(value) {
   let text = String(value ?? "").trim()
   if (!text) return ""
   if (text.includes("%")) text = text.replace(/%([^%]+)%/g, (_, name) => process.env[name] ?? "")
   text = text.replace(/^"+|"+$/g, "").trim()
-  text = text.replace(/,[0-9]+\s*$/, "") // DisplayIcon 结尾的图标序号
+  text = text.replace(/,[ \t]*[0-9]+[ \t]*$/, "") // DisplayIcon 结尾的图标序号（兼容 ",3" 与 ", 3"）
   text = text.replace(/[\\/]+$/, "")
   if (!/^[A-Za-z]:[\\/]/.test(text) && !text.startsWith("\\\\")) return ""
   return text
@@ -302,13 +330,31 @@ function driveInstallDirs(env) {
   return dirs
 }
 
-let windowsDiscoveryCache = { at: 0, exes: [], dirs: [] }
+/**
+ * 注册表发现缓存键：必须包含影响候选装配的全部环境事实（含 os.homedir()）。
+ * 旧实现是无键缓存，换用户 / 换 HOME / 换盘符后 60s 内仍返回上一个用户的发现结果。
+ */
+export function windowsDiscoveryCacheKey(env) {
+  return JSON.stringify([
+    String(env.SystemDrive ?? ""),
+    String(env.LOCALAPPDATA ?? ""),
+    String(env.PROGRAMFILES ?? ""),
+    String(env["PROGRAMFILES(X86)"] ?? ""),
+    String(os.homedir() ?? ""),
+  ])
+}
+
+let windowsDiscoveryCache = { key: "", at: 0, exes: [], dirs: [] }
 
 function windowsDiscovered(env) {
   const current = Date.now()
-  if (current - windowsDiscoveryCache.at < 60_000) return windowsDiscoveryCache
+  const key = windowsDiscoveryCacheKey(env)
+  if (windowsDiscoveryCache.key === key && current - windowsDiscoveryCache.at < 60_000) {
+    return windowsDiscoveryCache
+  }
   const registry = registryInstallPaths()
   windowsDiscoveryCache = {
+    key,
     at: current,
     exes: registry.exes,
     dirs: registry.dirs,
@@ -390,6 +436,7 @@ function localProbeKey(env, platform) {
     env.LOCALAPPDATA ?? "",
     env.PROGRAMFILES ?? "",
     env["PROGRAMFILES(X86)"] ?? "",
+    String(os.homedir() ?? ""),
   ])
 }
 
@@ -424,7 +471,7 @@ export function readLocalClientVersion({ env = process.env, platform = process.p
 /** 测试用：清掉本机探测缓存 */
 export function resetLocalVersionCache() {
   localProbeCache = { key: "", at: 0, version: "" }
-  windowsDiscoveryCache = { at: 0, exes: [], dirs: [] }
+  windowsDiscoveryCache = { key: "", at: 0, exes: [], dirs: [] }
 }
 
 /**
@@ -492,7 +539,7 @@ function createSdkScanState() {
 /** 锚点预筛：绝大多数 64KB 块不含任何常量，直接跳过后续正则 */
 const SDK_ANCHOR_RE = /qU\s*=|KQ\s*=|nodejs\.org\/download\/release|_L\s*=|claude-cli\/|phanthy-codeo\/|["']v\d/
 
-function absorbSdkChunk(state, text) {
+function absorbSdkChunk(state, text, { countFrom = 0 } = {}) {
   if (typeof text !== "string" || text.length < 16) return
   if (!SDK_ANCHOR_RE.test(text)) return
 
@@ -518,10 +565,13 @@ function absorbSdkChunk(state, text) {
   // Bun 内嵌 Node 运行时：真值在 nodejs.org/download/release/v<ver>/ 下载 URL 中，
   // 优先于二进制里大量 `"v1.0.0"` 之类的占位字符串（后者仅作旧包/测试夹具兜底）。
   for (const m of text.matchAll(/nodejs\.org\/download\/release\/(v\d{1,3}\.\d{1,3}\.\d{1,3}(?:[-+][0-9A-Za-z.-]{1,16})?)\//g)) {
+    // 跨块 512B 重叠区里的常量在上一块已计过数，这里只统计延伸到新块的部分，避免重复计数。
+    if (m.index + m[0].length <= countFrom) continue
     const version = normalizeRuntimeVersion(m[1])
     if (version) state.runtimeUrlCounts.set(version, (state.runtimeUrlCounts.get(version) ?? 0) + 1)
   }
   for (const m of text.matchAll(/["'](v\d{1,3}\.\d{1,3}\.\d{1,3}(?:[-+][0-9A-Za-z.-]{1,16})?)["']/g)) {
+    if (m.index + m[0].length <= countFrom) continue
     const version = normalizeRuntimeVersion(m[1])
     if (version) state.runtimeQuotedCounts.set(version, (state.runtimeQuotedCounts.get(version) ?? 0) + 1)
   }
@@ -635,23 +685,27 @@ function sdkCacheKey(env, platform, scanFile) {
     env[LOCALAPPDATA_KEY] ?? "",
     env[PROGRAMFILES_KEY] ?? "",
     env[PROGRAMFILES_X86_KEY] ?? "",
+    String(os.homedir() ?? ""),
   ])
 }
 
 let sdkLocalCache = { key: "", at: 0, result: null }
 
-/** 五个字段全部命中即可提前退出，不再继续读完窗口 */
-function sdkFileSatisfied(result) {
-  return Boolean(
-    result.sdkVersion && result.runtimeVersion && result.inferenceUa &&
-    result.claudeCliVersion && result.codeoUa,
-  )
+/**
+ * 单文件「已尽其用」判据：sidecar 文件命中 sdk/runtime/claude-cli/inference UA 四字段、
+ * codeo 文件命中 codeo UA，即可停止读完该文件的 128MB 窗口（跨文件合并后才要求五字段全中）。
+ * 常量集中在窗口尾部，提前退出能显著减少启动期的同步分块读。
+ */
+function fileSatisfied(state) {
+  const sidecarFields = state.sdkVersion && state.runtimeVersion && state.claudeCliVersion && state.inferenceUa
+  return Boolean(sidecarFields || state.codeoUa)
 }
 
 /**
  * 同步读本机 claude-sidecar.exe / phanthy-codeo.exe 的有限窗口并解析常量。
- * 5 分钟正缓存 / 30 秒负缓存、128MB 扫描窗口、64KB 流式分块、256MB 体积上限；
- * 缓存键包含新增 env；任何异常都当「没读到」，绝不抛错或阻塞。
+ * 5 分钟正缓存 / 30 秒负缓存、128MB 扫描窗口、64KB 流式分块、256MB 体积上限、
+ * 最多扫 MAX_SIDECAR_SCAN_FILES 个文件（1 文件 1 窗口）；缓存键包含新增 env 与
+ * os.homedir()；任何异常都当「没读到」，绝不抛错或阻塞。
  */
 export function readLocalSdkConstants({
   env = process.env,
@@ -674,7 +728,7 @@ export function readLocalSdkConstants({
     const files = pinned ? [pinned] : sidecarCandidates(env, platform)
     let reads = 0
     for (const file of files) {
-      if (reads >= 6) break
+      if (reads >= MAX_SIDECAR_SCAN_FILES) break
       let stat
       try {
         stat = fs.statSync(file)
@@ -697,9 +751,11 @@ export function readLocalSdkConstants({
           const readAt = Math.max(0, offset - overlap)
           const got = fs.readSync(fd, buf, 0, want + overlap, readAt)
           if (got <= 0) break
-          absorbSdkChunk(state, buf.subarray(0, got).toString("latin1"))
+          // 首块无重叠；后续块只有延伸到新块（index + len > overlap）的常量才计入，避免重叠区重复计数。
+          const countFrom = offset === 0 ? 0 : Math.min(overlap, got)
+          absorbSdkChunk(state, buf.subarray(0, got).toString("latin1"), { countFrom })
           offset += want
-          if (sdkFileSatisfied(finalizeSdkState(state))) break
+          if (fileSatisfied(state)) break
         }
         reads += 1
         result = { ...finalizeSdkState(state), ...result }

@@ -18,8 +18,10 @@ function gitRoot() {
 
 const root = gitRoot()
 if (!root) {
-  console.error("install-hooks: 当前目录不是 git 仓库。先 git init，再跑一次。")
-  process.exit(2)
+  // npm 会在 pack / publish / install 时触发 prepare；从压缩包或非 git 目录跑这些，
+  // 没有 .git 是正常情形，不能因此把打包/安装搞失败（钩子只是便利项，不是门禁）。
+  console.log("install-hooks: 当前目录不是 git 仓库，跳过钩子安装（npm 打包流程不受影响）")
+  process.exit(0)
 }
 
 const hooksDir = join(root, ".git", "hooks")

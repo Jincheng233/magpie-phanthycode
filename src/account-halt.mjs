@@ -21,11 +21,40 @@ export const HALT_CACHE_TTL_MS = 3_000
 
 const memoryHalts = new Map()
 
-const BAN_MARKERS = /当前账户已被封禁|账户已被封禁|账号已被封禁|请加微信群联系客服处理|disabled_account|account_frozen|account_disabled/i
+/**
+ * 终局封禁的命中标记。落盘的 reason 只允许是「命中的标记片段或 code」，
+ * 绝不落上游回显的请求原文（可能夹带凭据 / 请求体），否则等于凭据明文进磁盘与日志。
+ */
+const BAN_MARKER_PATTERNS = [
+  /当前账户已被封禁/,
+  /账户已被封禁/,
+  /账号已被封禁/,
+  /请加微信群联系客服处理/,
+  /disabled_account/i,
+  /account_frozen/i,
+  /account_disabled/i,
+]
+
+const BAN_MARKERS = new RegExp(BAN_MARKER_PATTERNS.map((pattern) => pattern.source).join("|"), "i")
 
 export function isTerminalBan(text) {
   const value = String(text ?? "")
   return isAccountDisabled(value) || BAN_MARKERS.test(value)
+}
+
+/**
+ * 把任意上游文本归一成可安全落盘的熔断原因：只保留第一个命中的标记片段；
+ * 若命中 isAccountDisabled 但无上述标记，则落 code "account_disabled"；
+ * 其余情况落通用 code "terminal_ban"。绝不返回原文。
+ */
+export function sanitizeHaltReason(text) {
+  const value = String(text ?? "")
+  for (const pattern of BAN_MARKER_PATTERNS) {
+    const match = pattern.exec(value)
+    if (match) return match[0]
+  }
+  if (isAccountDisabled(value)) return "account_disabled"
+  return "terminal_ban"
 }
 
 export function haltFile(account) {
@@ -62,7 +91,8 @@ export function markHalt(account, options = {}) {
     : options && typeof options === "object" ? options : {}
   const { reason = "", now = Date.now, ttlMs = ACCOUNT_HALT_MS } = opts
   const current = Number(now())
-  const record = { schemaVersion: 1, at: current, ttlMs, reason: String(reason ?? "").slice(0, 200) }
+  // 只落命中片段 / code，绝不落上游回显原文（可能夹带凭据）。
+  const record = { schemaVersion: 1, at: current, ttlMs, reason: sanitizeHaltReason(reason) }
   // 先写内存级熔断：即使落盘失败，后续 assertNotHalted 也立即生效，绝不 fail-open。
   memoryHalts.set(key, { record, cachedAt: current })
   if (!writeJson(haltFile(key), record)) {

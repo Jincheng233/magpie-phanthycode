@@ -16,7 +16,7 @@
 //   ② authorize() 必须立刻返回 —— 等用户在 callback() 里等，不要在这里 await。
 //   ③ refresh 的返回值是**合并**进旧记录的 —— 没给旧字段就等于把它们清空。
 
-import { ApiError, TIMEOUT, asSignInExpired, isAuthFailure } from "./src/api.mjs"
+import { ApiError, asSignInExpired, isAuthFailure } from "./src/api.mjs"
 import { assertNotHalted, isTerminalBan, markHalt } from "./src/account-halt.mjs"
 import { catalogEntries } from "./src/catalog.mjs"
 import { createCatalogCache } from "./src/catalog-cache.mjs"
@@ -93,7 +93,7 @@ import {
 import { assertTrustedUrl } from "./src/origin.mjs"
 import { fetchCatalog, fetchProfile, request as phanthyRequest } from "./src/phanthy-api.mjs"
 import { RESUME_CSP, RESUME_PATH, openInProfile, renderResumePage } from "./src/resume-window.mjs"
-import { createDailyActivity, dailyEligibilityOf, dayKeyOf, dailyLoginReward, dailyLoginStreak } from "./src/activity.mjs"
+import { createDailyActivity, dayKeyOf, dailyLoginReward, dailyLoginStreak } from "./src/activity.mjs"
 import { ACTIVITY_WINDOW_NAME, activityDisplayOf, activityStateOf } from "./src/activity-report.mjs"
 import {
   importPrivateKey,
@@ -208,6 +208,9 @@ const INVITE_HARVEST_INTERVAL_MS = 24 * 60 * 60_000
 
 const INVITE_HARVEST_TIMEOUT_MS = 2_000
 
+/** inviteHarvestAttempts 的容量上限：超过后淘汰最旧的账号记录，避免长跑无限增长 */
+const INVITE_HARVEST_ATTEMPTS_MAX = 256
+
 const FALLBACK_LOGIN_NOTE =
   "没能打开独立登录窗口（没找到 Chromium / 启动失败 / 被已有的浏览器实例接管），已改用你的默认浏览器打开授权页。"
 
@@ -269,6 +272,15 @@ const INFERENCE_COOLDOWN_MS = Number(process.env.PHANTHY_INFERENCE_COOLDOWN_MS) 
 const INFERENCE_RETRY_BUDGET_MS = Number(process.env.PHANTHY_INFERENCE_RETRY_BUDGET_MS) > 0
   ? Number(process.env.PHANTHY_INFERENCE_RETRY_BUDGET_MS)
   : 45_000
+
+/**
+ * 推理首字节（响应头）超时，必须与官方 `x-stainless-timeout: 600` 口径一致（10 分钟）。
+ * api.mjs 的 `TIMEOUT.stream`（300s）是通用流超时，与推理面声明的 600s 不一致：
+ * 若本插件按 300s 掐断而请求头声明 600s，上游会看到一个「声明 10 分钟、3 分钟就放弃」
+ * 的异常客户端。这里单独立一个推理面常量，与 http.mjs 的 `x-stainless-timeout` 对齐，
+ * 两处口径唯一，改一处必须同步另一处。
+ */
+const INFERENCE_FIRST_BYTE_TIMEOUT_MS = 600_000
 
 /** OAuth refresh 429/5xx 退避：3 次，5s → 300s 负缓存 */
 const REFRESH_MAX_RETRIES = 3
@@ -395,9 +407,22 @@ let referralFetchedFor = ""
 
   // OAuth refresh 的失败负缓存（429/5xx）：同一账号在退避窗口内不重复打 /oauth/token。
   const refreshCooldown = new Map()
+  const REFRESH_COOLDOWN_MAX = 256
 
   // 401 桥内刷新的去重锁：并发 401 共用一次 OAuth 续期，不放大 /oauth/token。
   const oauth401Lock = createRefreshLock({ replayMs: 3_000 })
+
+  // 负缓存/尝试记录都要有淘汰：长跑多账号时 Map 不能无限增长。
+  function pruneRefreshCooldown(now = Date.now()) {
+    for (const [token, until] of refreshCooldown) {
+      if (Number(until) <= now) refreshCooldown.delete(token)
+    }
+    while (refreshCooldown.size > REFRESH_COOLDOWN_MAX) {
+      const oldest = refreshCooldown.keys().next().value
+      if (oldest === undefined) break
+      refreshCooldown.delete(oldest)
+    }
+  }
 
   // 产品事件节流：app_daily_active 每日一次，message_sent / api_request_failed 60s 一次。
   const telemetryDay = new Map()
@@ -444,6 +469,7 @@ let referralFetchedFor = ""
    *（避免回放同一张失配票）。
    */
   async function matchingInferenceInstallation(account, auth, token, { fetch, signal } = {}) {
+    assertNotHalted(account)
     const current = readInstallation(account)
     if (inferenceKeyMatchesToken(current, token)) return current
     const renewed = await refreshInferenceToken({ account, auth, fetchImpl: fetch, signal })
@@ -456,10 +482,15 @@ let referralFetchedFor = ""
     return renewed
   }
 
-  /** OAuth refresh 单飞 + 429/5xx 退避负缓存，供 auth.refresh 与 401 桥内刷新共用 */
-  async function renewOAuthAccess(auth) {
+  /**
+   * OAuth refresh 单飞 + 429/5xx 退避负缓存，供 auth.refresh 与 401 桥内刷新共用。
+   * `signal` 透传给 refreshAccessToken / sleep：宿主已取消的请求不会继续睡满退避、
+   * 也不会把 /oauth/token 打完才放弃。
+   */
+  async function renewOAuthAccess(auth, signal) {
     if (!auth?.refresh) return undefined
     assertNotHalted(uidOf(auth))
+    pruneRefreshCooldown()
     const cooldownUntil = Number(refreshCooldown.get(auth.refresh) ?? 0)
     if (cooldownUntil > Date.now()) {
       throw new ApiError(
@@ -471,7 +502,7 @@ let referralFetchedFor = ""
     for (let attempt = 0; ; attempt += 1) {
       try {
         t = await refreshLock.run(`${PROVIDER}\n${auth.refresh}`, () =>
-          refreshAccessToken({ refreshToken: auth.refresh, base: BASE, fetchImpl }),
+          refreshAccessToken({ refreshToken: auth.refresh, base: BASE, fetchImpl, signal }),
         )
         refreshCooldown.delete(auth.refresh)
         break
@@ -486,11 +517,30 @@ let referralFetchedFor = ""
           : Math.min(300_000, 5_000 * 2 ** attempt)
         refreshCooldown.set(auth.refresh, Date.now() + backoff)
         if (attempt >= REFRESH_MAX_RETRIES - 1) throw error
-        await sleep(backoff)
+        await sleep(backoff, signal)
       }
     }
     recordLoginSuccess()
     return t
+  }
+
+  /**
+   * 把「桥内刷新失败」的原始 401 交回宿主时统一带 `x-magpie-sign-in: kept`：
+   * 桥内刷新失败（网络错 / 429 / 5xx / refresh 轮换）都不是明确凭据失效，
+   * 交裸 401 会让宿主把账号直接标成登录过期，丢掉一次可恢复的续期机会。
+   * 保留原始状态码（默认 401）与正文，只加 kept 头并去掉会被重算的长度/编码头。
+   */
+  function keptAuthResponse(res, account) {
+    const headers = new Headers(res?.headers)
+    headers.set("x-magpie-sign-in", "kept")
+    headers.delete("content-encoding")
+    headers.delete("content-length")
+    // 保留原始正文流（peek 用的是 clone，body 未被消费），状态码沿用原始 401。
+    return new Response(res?.body ?? null, {
+      status: Number(res?.status) || 503,
+      statusText: res?.statusText || "",
+      headers,
+    })
   }
 
   const inviteModeOn = () => {
@@ -565,14 +615,18 @@ let referralFetchedFor = ""
             pendingInviteSource = source
             if (!source.code) return null
             // 同一自动源重复 ask（宿主可能重试）只抓一次分享页，避免多余出站与重复写入。
+            // 注意：referralFetchedFor 必须在抓成功**之后**置位——抓分享页抛错时若已置位，
+            // 下次 ask 会直接 return null，邀请状态被静默丢弃。
             if (!explicit && referralFetchedFor === source.code) return null
-            referralFetchedFor = source.code
 
             const { state: referralState, reason, status } = await fetchReferralState({
               base: BASE,
               code: source.code,
               fetchImpl,
             })
+            // 只在抓取**成功**（HTTP 2xx）后置位：网络错 / 超时 / 取消时不置位，
+            // 下次 ask 仍会重试，避免一次失败的抓取被记成「已抓过」而静默丢弃邀请状态。
+            if (status >= 200 && status < 300) referralFetchedFor = source.code
 
             if (!referralState && (status === 404 || status === 410) && source.uid && source.kind !== "reserved") {
               try {
@@ -653,6 +707,8 @@ let referralFetchedFor = ""
                     })
                   } catch {}
                 }, RESUME_WINDOW_DELAY_MS)
+                // 后台定时器（非 await）：unref，不因它阻止进程退出。
+                timer.unref?.()
                 resumeTimers.push(timer)
                 resumeScheduled = true
               }
@@ -733,6 +789,9 @@ let referralFetchedFor = ""
               }
             } catch (error) {
               stopResumeTimers()
+              // startLoopback / 打开登录窗口失败：复位邀请抓取标记，下次 ask 重新抓，
+              // 避免把一次失败的抓取记成「已抓过」而静默丢弃邀请状态。
+              referralFetchedFor = ""
               try {
                 listener.close()
               } catch {}
@@ -1096,7 +1155,9 @@ let referralFetchedFor = ""
             }
 
             const send = async (targetHeaders = headers) => {
-              const timeoutSignal = callerSignal ? undefined : AbortSignal.timeout(TIMEOUT.stream)
+              // 熔断闸门：403 循环里的重试 send 也带 Bearer，终局熔断后一律不再出站。
+              assertNotHalted(account)
+              const timeoutSignal = callerSignal ? undefined : AbortSignal.timeout(INFERENCE_FIRST_BYTE_TIMEOUT_MS)
               return await callUpstream(
                 () =>
                   fetchImpl(url, {
@@ -1106,7 +1167,7 @@ let referralFetchedFor = ""
                     redirect: "manual",
                     signal: callerSignal ?? timeoutSignal,
                   }),
-                { callerSignal, timeoutSignal },
+                { callerSignal, timeoutSignal, timeoutMs: INFERENCE_FIRST_BYTE_TIMEOUT_MS },
               )
             }
 
@@ -1150,6 +1211,8 @@ let referralFetchedFor = ""
                 break
               }
               if (callerSignal?.aborted) break
+              // 换票请求带 Bearer：终局熔断后不再出站。
+              assertNotHalted(account)
               const renewed = await inferenceRenewLock.run(`${PROVIDER}\n${account}`, () =>
                 refreshInferenceToken({
                   account,
@@ -1217,9 +1280,14 @@ let referralFetchedFor = ""
               } else if (isLoginBroken(401, peek)) {
                 try {
                   const updated = await oauth401Lock.run(`${PROVIDER}\n${account}`, () =>
-                    renewOAuthAccess(fresh),
+                    renewOAuthAccess(fresh, callerSignal),
                   )
-                  if (updated?.access && updated.access !== bearer) {
+                  // refresh_token 被轮换：桥内重试只能用新 access，但新 refresh 没有写回通道，
+                  // 继续重试会把轮换后的 refresh 留在内存里丢给下一次续期。直接交回带 kept 的
+                  // 401，让宿主走标准续期把新 refresh 落库。
+                  if (updated?.refresh && updated.refresh !== fresh.refresh) {
+                    res = keptAuthResponse(res, account)
+                  } else if (updated?.access && updated.access !== bearer) {
                     headers.authorization = `Bearer ${updated.access}`
                     if (needsProof && installation) {
                       // P0-4：403 换票后若公钥/票失配，先取回匹配记录并同步会话头，
@@ -1259,7 +1327,9 @@ let referralFetchedFor = ""
                     leaseReason = res.headers?.get?.("x-phanthy-lease-reason") ?? leaseReason
                   }
                 } catch {
-                  // 刷新失败时把原始 401 交回宿主，由宿主走标准登录失效流程。
+                  // 桥内刷新失败（网络错 / 429 / 5xx / 退避被取消）：不是明确凭据失效，
+                  // 交回带 x-magpie-sign-in: kept 的 401，保留原始正文与状态码，由宿主续期。
+                  res = keptAuthResponse(res, account)
                 }
               }
             }
@@ -1321,12 +1391,13 @@ let referralFetchedFor = ""
                 key: String(usageKey),
                 walletCache,
                 summaryCache,
+                signal: opt?.signal,
               }),
             { timeoutMs: 10_000, signal: opt?.signal },
           )
         } catch (error) {
           if (error instanceof QuotaShapeError) throw error
-          if (isAuthFailure(error)) return { error: SIGN_IN_EXPIRED_MESSAGE, windows: [] }
+          if (isAuthFailure(error)) return { error: SIGN_IN_EXPIRED_MESSAGE, windows: [], signIn: "expired" }
           return { error: String(error?.message ?? error), windows: [] }
         }
 
@@ -1365,18 +1436,8 @@ let referralFetchedFor = ""
             sign: (canonical) => signCanonical(identityKeyOf(installation), canonical),
           }
           const daily = dailyActivity()
-          const state = await daily.status(auth, identity)
-          if (state.outcome === "ok") {
-            const already = claimedFrom(state.rewards, "今日已签到")
-            if (already) return already
-            // 官方 activityStore 的资格门：reward_status / feature_flags.daily_enabled /
-            // daily.status 明确不可领时，不发送 POST claim。
-            const gate = dailyEligibilityOf(state.rewards, { now: () => Date.now() })
-            if (!gate.eligible) {
-              return { outcome: "failed", message: `签到失败：今日不可领取（${gate.reason}）` }
-            }
-          }
-
+          // 资格判断只保留 claim 内部 before（状态读取 + 资格门一次完成），
+          // 不再在调用方重复读一次 daily.status，避免 3 次 GET + 1 次 POST。
           const result = await daily.claim(auth, identity)
           if (result.outcome === "signIn") throw asSignInExpired(SIGN_IN_EXPIRED_MESSAGE)
           if (result.outcome === "claimed" || result.outcome === "done") {
@@ -1392,7 +1453,8 @@ let referralFetchedFor = ""
                 if (Number.isFinite(days) && days > 1) streak = days
               }
             }
-            activityCache.clear?.()
+            // 只清本账号的活动缓存：clear() 不传 key 会清空所有账号的缓存行。
+            activityCache.clear?.(account)
             return {
               // 透传 `daily.claim()` 判出来的结果：上游「今日已签到」必须是 `done`，
               // 否则宿主每天都补一次时间戳并亮金额（R6）。
@@ -1407,7 +1469,9 @@ let referralFetchedFor = ""
           }
           return {
             outcome: "failed",
-            message: `签到失败${result.code ? `（${result.code}）` : ""}`,
+            // 透传 claim 给出的可读原因（如资格门 reward_rejected / risk_review），
+            // 只有 claim 未给 message 时才回落到「签到失败（code）」，避免把具体原因吞掉。
+            message: result.message || `签到失败${result.code ? `（${result.code}）` : ""}`,
           }
         })
 
@@ -1465,6 +1529,8 @@ let referralFetchedFor = ""
     let accountId = ""
     let accountScope = ""
     let uid = fingerprint(access)
+    // 登录三路（浏览器回调 / 本机导入 / 粘贴令牌）都带 Bearer 出站：终局熔断后不再试探。
+    assertNotHalted(uid)
     try {
       const profile = await fetchProfile({ access }, { fetchImpl })
       accountScope = String(profile?.account?.uuid ?? "").trim()
@@ -1557,23 +1623,7 @@ let referralFetchedFor = ""
     })
   }
 
-  // 走到这里说明「今天已经领过了」——宿主契约里这必须是 `done`，不是 `claimed`：
-  // `claimed` 只表示「本次新领到」，宿主会补时间戳并亮绿灯金额；把已领报成新领，
-  // 面板上就会出现「每天第一次点签到都显示刚领到 N 积分」的假象（R6）。
-  function claimedFrom(rewards, message, outcome = "done") {
-    const reward = dailyLoginReward(rewards)
-    if (!reward) return null
-    const credit = Number(reward.points ?? reward.credit ?? 0)
-    const streak = dailyLoginStreak(rewards)
-    return {
-      outcome,
-      ...(Number.isFinite(credit) && credit > 0 ? { credit } : {}),
-      ...(Number.isFinite(streak) && streak > 1 ? { streak } : {}),
-      message,
-    }
-  }
-
-  /** 读一次活动状态（有缓存）；读不到就不占卡片一行 —— 失败的细节由签到与日志说 */
+  // 读一次活动状态（有缓存）；读不到就不占卡片一行 —— 失败的细节由签到与日志说
   async function activityWindowOf(auth) {
     const account = String(uidOf(auth) ?? "").trim()
     if (!account) return null
@@ -1768,10 +1818,22 @@ let referralFetchedFor = ""
     }
   }
 
+  function pruneInviteHarvestAttempts(now = Date.now()) {
+    for (const [account, entry] of inviteHarvestAttempts) {
+      if (now - Number(entry?.at ?? 0) >= INVITE_HARVEST_INTERVAL_MS) inviteHarvestAttempts.delete(account)
+    }
+    while (inviteHarvestAttempts.size > INVITE_HARVEST_ATTEMPTS_MAX) {
+      const oldest = inviteHarvestAttempts.keys().next().value
+      if (oldest === undefined) break
+      inviteHarvestAttempts.delete(oldest)
+    }
+  }
+
   async function harvestInviteCode(auth) {
     try {
       const account = String(uidOf(auth) ?? "").trim()
       if (!account) return null
+      pruneInviteHarvestAttempts()
       assertNotHalted(account)
 
       if (inviteSources.readCode(account)) return null
@@ -1888,14 +1950,14 @@ let referralFetchedFor = ""
 
   // ── 上游调用与错误出口 ───────────────────────────────────────────────────
 
-  async function callUpstream(send, { callerSignal, timeoutSignal } = {}) {
+  async function callUpstream(send, { callerSignal, timeoutSignal, timeoutMs = INFERENCE_FIRST_BYTE_TIMEOUT_MS } = {}) {
     try {
       return await send()
     } catch (error) {
       const name = String(error?.name ?? "")
       const isAbort = name === "TimeoutError" || name === "AbortError"
       if (!isAbort || (callerSignal?.aborted && !timeoutSignal)) throw error
-      const seconds = Math.round(TIMEOUT.stream / 1000)
+      const seconds = Math.round(timeoutMs / 1000)
       throw new ApiError(
         `上游 ${seconds} 秒内没有返回响应头（插件侧流式硬限），已按 504 交给宿主` +
           `（error=${name || "unknown"}${error?.message ? `: ${String(error.message).slice(0, 120)}` : ""}）`,

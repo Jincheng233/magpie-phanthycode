@@ -1,4 +1,4 @@
-import { MAX_BODY_PREFIX_BYTES, readPrefix } from "./body-read.mjs"
+import { MAX_BODY_PREFIX_BYTES, MAX_SUCCESS_BODY_BYTES, readPrefixResult } from "./body-read.mjs"
 import { clockSkewMsOf } from "./clock-skew.mjs"
 import {
   CODE_VALUES,
@@ -12,7 +12,7 @@ import {
 import { trustedUrlOf } from "./origin.mjs"
 import { isAccountDisabled } from "./status.mjs"
 
-export { clockSkewMsOf }
+export { clockSkewMsOf, MAX_SUCCESS_BODY_BYTES }
 
 export class ApiError extends Error {
   constructor(message, { status = 0, code = "", url = "", body } = {}) {
@@ -88,16 +88,21 @@ const GRANULAR_FAMILIES = Object.freeze({
   localevents: { headers: () => ({ "content-type": "application/json" }), bearer: true },
 })
 
-/** 绝不允许发出 `Authorization: Bearer ` 空值：那等于自报凭据损坏。 */
+/**
+ * 把 Bearer 注入头集。不变式：
+ * - 调用方显式给出的非空 authorization（如 `Basic xyz`）一律原样保留，绝不覆盖；
+ * - 显式空值 / 裸 `Bearer` 视为无效凭据，按既有不变式不外发，删掉后视同缺头再注入；
+ * - 只有缺头时才注入 token。
+ */
 function attachBearer(headers, auth) {
-  const token = auth?.access || auth?.token || auth?.key
-  if (Object.prototype.hasOwnProperty.call(headers, "authorization")) {
+  const has = Object.prototype.hasOwnProperty.call(headers, "authorization")
+  if (has) {
     const value = String(headers.authorization ?? "").trim()
-    if (!value || /^Bearer\s*$/i.test(value)) delete headers.authorization
-    else if (token) headers.authorization = `Bearer ${String(token).trim()}`
-  } else if (token) {
-    headers.authorization = `Bearer ${String(token).trim()}`
+    if (value && !/^Bearer\s*$/i.test(value)) return headers
+    delete headers.authorization
   }
+  const token = auth?.access || auth?.token || auth?.key
+  if (token) headers.authorization = `Bearer ${String(token).trim()}`
   return headers
 }
 
@@ -112,15 +117,15 @@ export function headersFor(auth = {}, extra = {}, { family = "data" } = {}) {
   const headers = kind === "data"
     ? baseHeaders({ "content-type": "application/json" })
     : kind === "catalog" ? { accept: "application/json" } : {}
-  const token = auth?.access || auth?.token || auth?.key
   const merged = Object.assign(headers, extra)
+  // 显式 authorization 一律保留（含空值 / 裸 Bearer 按既有不变式处理）；仅缺头时注入 token。
   if (Object.prototype.hasOwnProperty.call(merged, "authorization")) {
     const value = String(merged.authorization ?? "").trim()
-    if (!value || /^Bearer\s*$/i.test(value)) delete merged.authorization
-    else if (token) merged.authorization = `Bearer ${String(token).trim()}`
-  } else if (token) {
-    merged.authorization = `Bearer ${String(token).trim()}`
+    if (value && !/^Bearer\s*$/i.test(value)) return merged
+    delete merged.authorization
   }
+  const token = auth?.access || auth?.token || auth?.key
+  if (token) merged.authorization = `Bearer ${String(token).trim()}`
   return merged
 }
 
@@ -137,8 +142,9 @@ export function localProductEventsHeaders(auth = {}, { anonymous = false, accoun
 }
 
 export async function read(res, url = "") {
-  // 有界读取：错误路径与成功信封都有 64KiB 确定上界，避免上游巨响应拖垮进程。
-  const text = await readPrefix(res, MAX_BODY_PREFIX_BYTES)
+  // 有界读取：错误路径用 64KiB 前缀；成功信封放宽到 4MiB，避免合法大响应被截断。
+  const limit = res.ok ? MAX_SUCCESS_BODY_BYTES : MAX_BODY_PREFIX_BYTES
+  const { text, bytes, truncated } = await readPrefixResult(res, limit)
   if (res.status >= 300 && res.status < 400) {
     const message = `上游返回 HTTP ${res.status} 重定向，已拒绝自动跟随`
     const body = { error: { code: CODES.upstreamUnavailable, message } }
@@ -148,12 +154,27 @@ export async function read(res, url = "") {
   try {
     body = text ? JSON.parse(text) : {}
   } catch {
+    // 成功路径被上限截断：明确报错，绝不伪装成 invalid_request。
+    if (res.ok && truncated) {
+      const message = `成功响应超过 ${MAX_SUCCESS_BODY_BYTES} 字节上限（已读 ${bytes} 字节），已拒绝解析`
+      throw new ApiError(message, { status: 502, code: CODES.upstreamError, url })
+    }
     // 绝不回显上游原文：HTML / 登录页 / 错误页可能夹带凭据或内部信息。
-    throw new ApiError(`返回的不是 JSON（HTTP ${res.status}）`, {
-      status: res.status,
-      code: errorCodeFor(res.status, {}),
-      url,
-    })
+    // 保留前缀文本仅用于登录失效判定，不写入 error（防 JSON.stringify 泄露）。
+    const loginBroken = isLoginBroken(res.status, { _text: text })
+    throw Object.assign(
+      new ApiError(`返回的不是 JSON（HTTP ${res.status}）`, {
+        status: res.status,
+        code: loginBroken ? CODES.sessionExpired : errorCodeFor(res.status, {}),
+        url,
+      }),
+      {
+        upstreamCode: "",
+        vendorStatus: res.status,
+        // 该分支同样带原始 Retry-After，交给调用方决定退避；read 本身不睡。
+        retryAfterRaw: res.headers?.get?.("retry-after") ?? null,
+      },
+    )
   }
   if (!res.ok) {
     const rawCode = body?.error?.code ?? body?.code
@@ -188,10 +209,14 @@ export function isAbortError(error, signal) {
   return signal?.aborted === true || error?.name === "AbortError" || error?.name === "TimeoutError"
 }
 
+/**
+ * 重试等待。**被 await 的定时器不能 unref**：unref 后若无其它句柄，
+ * Node 会在等待期间静默 exit 0，重试永远不发生。保留可取消性（resolve 即完成）。
+ */
 function sleep(ms) {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, Math.max(0, ms))
-    if (timer && typeof timer.unref === "function") timer.unref()
+    if (timer && typeof timer.ref === "function") timer.ref()
   })
 }
 
@@ -292,7 +317,10 @@ export function asSignInExpired(message = "登录已失效") {
 }
 
 export function isAuthFailure(e) {
-  return e instanceof ApiError && isLoginBroken(e.status, e.body ?? e.message)
+  if (!(e instanceof ApiError)) return false
+  // 非 JSON 分支没有可解析 body，靠 code 判定；JSON 分支同时保留正文文案判定。
+  if (e.code === CODES.sessionExpired) return true
+  return isLoginBroken(e.status, e.body ?? e.message)
 }
 
 export function isQuotaRefusal(e) {

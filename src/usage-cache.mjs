@@ -67,6 +67,29 @@ export function createUsageCache({
     return removed
   }
 
+  /**
+   * readSWR 专用淘汰：只清过期失败记录与过期失败条目，保留过期成功值。
+   * SWR 的语义就是「过期成功值继续服务直到后台刷新落地」，若把过期成功条目也清掉，
+   * 后续同 key / 其它 key 的 stale 读取会丢失过期值（跨 key 时尤其明显）。
+   */
+  function sweepStale() {
+    const at = now()
+    let removed = 0
+    for (const [key, failure] of failures) {
+      if (failure.expiresAt <= at) {
+        failures.delete(key)
+        removed += 1
+      }
+    }
+    for (const [key, entry] of entries) {
+      if (!entry.ok && entry.expiresAt <= at) {
+        entries.delete(key)
+        removed += 1
+      }
+    }
+    return removed
+  }
+
   function start(key, compute, { preserveStale = false } = {}) {
     const pending = inflight.get(key)
     if (pending) return pending
@@ -121,14 +144,18 @@ export function createUsageCache({
         throw new TypeError("usage cache 的 signal 必须是 AbortSignal")
       }
 
+      // 先捕获命中条目，再淘汰过期失败记录：过期成功值作为 stale 保留（SWR 语义），
+      // 过期失败记录与过期失败条目一律清掉，避免内存堆积。
       const hit = entries.get(key)
+      sweepStale()
       if (hit && hit.expiresAt > now()) {
         if (hit.ok) return Promise.resolve(hit.value)
         return Promise.reject(hit.error)
       }
 
       const stale = hit?.ok ? hit : undefined
-      if (!stale && signal?.aborted) {
+      // 已 abort 时绝不返回过期值：无论有没有 stale 都立即拒绝。
+      if (signal?.aborted) {
         return Promise.reject(signal.reason ?? new Error("usage cache 读取已中止"))
       }
 

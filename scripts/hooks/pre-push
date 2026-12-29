@@ -47,6 +47,12 @@ fi
 run_step "privacy-scan" node scripts/privacy-scan.mjs
 
 if [ "$full" = "1" ]; then
+  # 契约门禁与 ci.yml 一致：缺失即失败，不静默关闸。
+  if [ ! -f scripts/contract-diff.mjs ]; then
+    echo "pre-push: 门禁缺失 scripts/contract-diff.mjs，已阻止推送" >&2
+    exit 1
+  fi
+  run_step "[全档] contract-diff" node scripts/contract-diff.mjs --constants-only
   run_step "[全档] npm test" npm test --silent
   run_step "[全档] check-docs" node scripts/check-docs.mjs
   run_step "[全档] npm pack --dry-run" npm pack --dry-run

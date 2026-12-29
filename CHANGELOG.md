@@ -1,5 +1,87 @@
 # 更新记录
 
+## 1.0.10 — 2026-12-30
+
+在 1.0.9 的防封接线之上做一轮运行时与源码层加固：把「会打死账号 / 会静默吞状态 / 会无限增长 /
+会因限流或时钟回拨误判」的路径逐条收口，并把发布与文档门禁补成可测、可复现。
+门槛：`npm test` **894/894 全过**；`scripts/check.mjs` **65 项全过**；`check-ua.mjs` /
+`check-error-codes.mjs` / `check-docs.mjs` / `contract-diff.mjs --constants-only` 全绿；
+`check-maintenance.mjs` 无阻断项。
+
+### 推理恢复、熔断与签到
+
+- **401 桥内刷新失败不再裸打死账号**（`index.mjs`）：网络错 / 429 / 5xx / 退避被取消时统一交回
+  带 `x-magpie-sign-in: kept` 的 401（保留原状态码与正文，去掉会被重算的长度/编码头），由宿主走
+  标准续期；`renewOAuthAccess` 把 `signal` 透传给 `refreshAccessToken` 与退避 `sleep`，宿主已取消的
+  请求不再睡满退避、也不把 `/oauth/token` 打完。
+- **refresh_token 轮换不再桥内重试**（`index.mjs`）：`updated.refresh` 与原值不一致时直接交回 kept 401，
+  交宿主标准续期把新 refresh 落库，避免把轮换后的 refresh 留在内存里丢给下一次续期。
+- **熔断后带 Bearer 出站全路收口**（`index.mjs`）：推理 `send`、403 循环内 `refreshInferenceToken`、
+  `matchingInferenceInstallation`、登录三路 `identify` 全部前置 `assertNotHalted`，终局熔断后一律不再出站。
+- **签到资格判断收敛、请求减半**（`index.mjs` / `src/activity.mjs`）：调用方不再重复读一次 `daily.status`，
+  资格门只保留 `claim` 内部 before（状态读取 + 资格门一次完成），GET 由 3 次降为 1 次；上游「今日已签到」
+  归一为 `done`（R6），签到失败透传 `claim` 给出的可读原因（如 `reward_rejected`）。
+- **推理首字节超时对齐官方 600s**（`index.mjs`）：新增 `INFERENCE_FIRST_BYTE_TIMEOUT_MS = 600_000`，
+  与 `x-stainless-timeout: 600` 口径唯一，避免「声明 10 分钟、3 分钟就放弃」的异常客户端画像。
+- **usage 超时真正可取消**（`index.mjs` / `src/usage-windows.mjs`）：`buildUsageReport` 接收 `signal`，
+  合成带超时的 signal 传给 `fetchWallet` / `fetchUsageSummary`，外层 10s 超时后底层请求不再空跑。
+- **邀请状态不再被静默丢弃**（`index.mjs`）：`referralFetchedFor` 改为抓取成功（HTTP 2xx）后置位，
+  网络错 / 超时 / 取消时下次 `ask` 仍会重试；`startLoopback` 失败时复位该标记。
+- **缓存与定时器有界**（`index.mjs`）：`activityCache.clear(account)` 按账号清除；`refreshCooldown` /
+  `inviteHarvestAttempts` 增加时间 + 容量淘汰；后台 resume 定时器 `unref`，不阻止进程退出。
+
+### 源码层加固
+
+- **本机版本探测更稳**（`src/client-version.mjs`）：`reg.exe` 输出按系统 OEM 码页（cp936 / gbk /
+  gb18030）解码，避免中文系统下多字节路径被解成 U+FFFD 导致版本静默回落基线；发现 / 探测缓存键纳入
+  `os.homedir()`，换用户 / 换 HOME 后不再返回上一个用户的发现结果；sidecar 扫描收敛为最多 2 个文件、
+  单文件「已尽其用」提前退出、跨块重叠区去重计数，启动开销随候选数不再线性放大。
+- **熔断原因不落原文**（`src/account-halt.mjs`）：`markHalt` 的 reason 只保留命中的标记片段或
+  code（`sanitizeHaltReason`），绝不落上游回显的请求原文（可能夹带凭据）。
+- **Bearer 注入不变式统一**（`src/api.mjs`）：`attachBearer` / `headersFor` 对显式 `authorization`
+  一律原样保留（含 `Basic` 等非空值），空值 / 裸 `Bearer` 按既有不变式删除后再注入，只有缺头才注入 token。
+- **成功信封不再被 64KiB 误截**（`src/api.mjs` / `src/body-read.mjs`）：成功路径（2xx）读取放宽到 4MiB，
+  新增 `readPrefixResult` 返回 `{text,bytes,truncated}`；被上限截断时明确报 502，绝不伪装成 invalid_request；
+  非 JSON 分支带 `sessionExpired` code 与 `retryAfterRaw`，供调用方判登录失效与退避。
+- **重试等待必须真正发生**（`src/api.mjs`）：`sleep` 由 `unref` 改为 `ref`，被 await 的退避定时器不再
+  因无其它句柄而让 Node 静默 exit、重试永远不触发。
+- **活动状态错误不再被吞成 ok**（`src/activity.mjs`）：`status()` 对 HTTP ≥ 400 如实返回 `failed` 并带真实
+  status；`claim` 内部 before 非 ok 时绝不继续发 POST claim。
+- **出站预算抗时钟回拨**（`src/outbound-budget.mjs`）：`clampClock` 把当前时间钳到不早于上次，
+  系统时间回拨时滑动窗口不会永不过期、预算不会永不释放。
+- **产品事件日预算落地**（`src/product-events.mjs`）：按「事件 + UTC 日 + 账号」计数，超限或该事件无预算档
+  静默丢弃（fail-silent），不重试、不抛错、不阻塞主流程。
+- **注册请求不写空 Bearer**（`src/registration.mjs`）：缺 `accessToken` 时不写 `authorization: "Bearer "`。
+- **原子写抗 Windows 占用**（`src/store.mjs`）：`renameWithRetry` 对 EPERM / EBUSY / EACCES / ENOTEMPTY
+  做有限次退避重试，保持「临时文件 + rename」原子写语义。
+- **usage SWR 语义修正**（`src/usage-cache.mjs`）：`readSWR` 只清过期失败记录与失败条目，保留过期成功值
+  （SWR 本就该服务 stale）；已 abort 时无论有没有 stale 都立即拒绝，绝不返回过期值。
+
+### 门禁与发布
+
+- **action 引用检查可判定限流**（`scripts/check-actions.mjs`）：40 位完整 SHA 记 `pinned`；GitHub 限流
+  单独成 `ratelimited`，与「真的查不到」区分；CI 下 `unknown` / `ratelimited` 判失败，本地只警告；
+  判定逻辑抽成纯函数 `classifyAction` / `resolveExit` 便于回归。
+- **文档时新性检查补锚点与无扩展名链接**（`scripts/check-docs.mjs`）：标题「N 条」核对跨子标题累加表格行；
+  相对链接查文件存在性 + markdown 锚点有效性 + 无扩展名链接（如 `./LICENSE`）；逻辑抽成纯函数可测。
+- **维护门禁口径统一**（`scripts/check-maintenance.mjs`）：`git status` 加 `core.quotepath=false`；
+  CHANGELOG 标题正则允许 `v` 前缀 / 多空格 / `##`·`###`，与 release 抽取口径一致。
+- **Release 抽取兼容 mawk**（`.github/workflows/release.yml`）：CHANGELOG 版本抽取不再用 `#{2,4}` 区间
+  正则（ubuntu-latest 的 mawk 支持不一致），改为数行首 `#` 个数（2~4）逐字符比对，行为与 gawk 一致。
+- **全档门禁补齐**（`scripts/hooks/pre-push`）：全档加 `contract-diff --constants-only`，门禁文件缺失即
+  阻止推送，不静默关闸。
+- **打包不再被钩子阻断**（`scripts/install-hooks.mjs`）：非 git 目录（`npm pack` / `publish` 的常规情形）
+  跳过钩子安装并 `exit 0`，钩子只是便利项、不是门禁，不能因此把打包 / 安装搞失败。
+- **发版失败条件收紧**（`scripts/release.mjs`）：有 token 且未交给 workflow 时，Release 建失败也算失败，
+  不再把「没建上 Release」当成功。
+
+### 测试
+
+新增 / 扩充回归用例覆盖上述全部改动：`tests/runtime-hardening.test.mjs`、`tests/src-misc-fixes.test.mjs`、
+`tests/check-actions.test.mjs`、`tests/check-docs.test.mjs`、`tests/check-maintenance.test.mjs`、
+`tests/changelog-parse.test.mjs`、`tests/api-response.test.mjs`，并在 `tests/anti-ban-wiring.test.mjs`
+追加「熔断后 403 循环零出站」用例。全量 `node --test "tests/**/*.test.mjs"` **894/894 全过**。
+
 ## 1.0.9 — 2026-12-30
 
 按 2.56.3 官方安装包明文 JS 与本机 sidecar 实测修正 1.0.8 残留的防封接线与本地探针缺陷。

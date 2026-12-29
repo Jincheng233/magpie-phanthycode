@@ -42,11 +42,14 @@ jobs:
         run: node scripts/privacy-scan.mjs
       - name: 官方常量差分
         # 四项官方常量基线，漂移即阻断；只做静态扫描，不联网、不依赖本机快照。
+        # 门禁「缺失即失败」：删了脚本不能静默关闸。
         run: |
           set -euo pipefail
-          if [ -f scripts/contract-diff.mjs ]; then
-            node scripts/contract-diff.mjs --constants-only
+          if [ ! -f scripts/contract-diff.mjs ]; then
+            echo "门禁缺失：scripts/contract-diff.mjs 不存在" >&2
+            exit 1
           fi
+          node scripts/contract-diff.mjs --constants-only
       - name: 打包面预演
         run: npm pack --dry-run
 

@@ -54,32 +54,42 @@ jobs:
       - name: 发布前检查与测试
         run: |
           set -euo pipefail
-          if [ -f scripts/check.mjs ]; then
-            if node -e "process.exit(require('./package.json').scripts?.['check:template'] ? 0 : 1)"; then
-              npm run check:template
-            else
-              node scripts/check.mjs
-            fi
+          # 门禁「缺失即失败」：删了脚本不能静默关闸，必须让发布红掉。
+          if [ ! -f scripts/check.mjs ] && ! node -e "process.exit(require('./package.json').scripts?.['check:template'] ? 0 : 1)"; then
+            echo "门禁缺失：scripts/check.mjs 不存在，且没有 check:template" >&2
+            exit 1
+          fi
+          if node -e "process.exit(require('./package.json').scripts?.['check:template'] ? 0 : 1)"; then
+            npm run check:template
+          else
+            node scripts/check.mjs
           fi
           if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then
             npm test
           elif compgen -G 'tests/*.test.mjs' > /dev/null; then
-            node --test tests/*.test.mjs
+            # 与 package.json:test 口径一致：同样挂 network-guard，并覆盖 tests/helpers/*.test.mjs
+            node --test --import ./tests/helpers/network-guard.mjs tests/*.test.mjs tests/helpers/*.test.mjs
           elif [ -f tests/smoke.mjs ]; then
             node tests/smoke.mjs
           else
             echo "没有可自动运行的语义测试" >&2
             exit 1
           fi
-          if [ -f scripts/check-docs.mjs ]; then
-            node scripts/check-docs.mjs
+          if [ ! -f scripts/check-docs.mjs ]; then
+            echo "门禁缺失：scripts/check-docs.mjs 不存在" >&2
+            exit 1
           fi
-          if [ -f scripts/privacy-scan.mjs ]; then
-            node scripts/privacy-scan.mjs
+          node scripts/check-docs.mjs
+          if [ ! -f scripts/privacy-scan.mjs ]; then
+            echo "门禁缺失：scripts/privacy-scan.mjs 不存在" >&2
+            exit 1
           fi
-          if [ -f scripts/contract-diff.mjs ]; then
-            node scripts/contract-diff.mjs --constants-only
+          node scripts/privacy-scan.mjs
+          if [ ! -f scripts/contract-diff.mjs ]; then
+            echo "门禁缺失：scripts/contract-diff.mjs 不存在" >&2
+            exit 1
           fi
+          node scripts/contract-diff.mjs --constants-only
           npm pack --dry-run
 
   release:
@@ -100,12 +110,27 @@ jobs:
             echo "没有 CHANGELOG.md，拒绝建空 Release" >&2
             exit 1
           fi
+          # 精确匹配版本标题：^#{2,4}[ \t]+v?<ver>($|[^0-9A-Za-z.+-])。
+          # 前缀匹配会把 "## 1.0.10" 当成 1.0.1 的正文；这里逐字符比对并校验后继字符。
+          # 不用 `#{2,4}` 区间正则：ubuntu-latest 的 mawk 对区间表达式支持不一致，
+          # 这里数行首 '#' 个数（2~4），行为与 gawk/JS 正则一致且 POSIX 安全。
           awk -v ver="$ver" '
-            /^## / {
+            {
+              s = $0
+              while (substr(s, 1, 1) == " " || substr(s, 1, 1) == "\t") s = substr(s, 2)
+              n_hash = 0
+              while (substr(s, n_hash + 1, 1) == "#") n_hash += 1
+              if (n_hash < 2 || n_hash > 4) { if (f) print; next }
               if (f) exit
-              if (substr($0, 4, length(ver)) == ver) { f = 1; next }
+              hdr = s
+              sub(/^#+[ \t]+/, "", hdr)
+              if (substr(hdr, 1, 1) == "v") hdr = substr(hdr, 2)
+              n = length(ver)
+              if (substr(hdr, 1, n) == ver) {
+                rest = substr(hdr, n + 1)
+                if (rest == "" || substr(rest, 1, 1) !~ /[0-9A-Za-z.+-]/) { f = 1; next }
+              }
             }
-            f { print }
           ' CHANGELOG.md | sed '/^[[:space:]]*$/d' > notes.md
           if [ ! -s notes.md ]; then
             echo "CHANGELOG.md 里没有 $ver 这一节，拒绝建空 Release" >&2

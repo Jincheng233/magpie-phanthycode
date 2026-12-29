@@ -186,7 +186,7 @@ test("401 桥内刷新 OAuth 并重签 canonical 原请求，只重试一次", a
       return json({ id: "msg_ok", type: "message" })
     },
     [TOKEN_PATH]: () =>
-      json({ access_token: "access-renewed", refresh_token: "refresh-renewed-2", expires_in: 1800 }),
+      json({ access_token: "access-renewed", expires_in: 1800 }),
   })
   const plugin = await PhanthyCodeAuthPlugin({}, { fetch: fetchImpl })
   const loader = await plugin.auth.loader(async () => authOf(account))
@@ -347,7 +347,7 @@ test("403→401 组合路径：403 换票轮换 inference 公钥后，401 重签
     [SUMMARY_PATH]: () =>
       json({ desktop_inference_token: fakeInferenceToken({ inferencePublicKey: rotated.publicKeyB64Url, scope: "rotated" }) }),
     [TOKEN_PATH]: () =>
-      json({ access_token: "access-renewed", refresh_token: "refresh-renewed-2", expires_in: 1800 }),
+      json({ access_token: "access-renewed", expires_in: 1800 }),
   })
   const plugin = await PhanthyCodeAuthPlugin({}, { fetch: fetchImpl })
   const loader = await plugin.auth.loader(async () => authOf(account))
@@ -593,4 +593,27 @@ test("A 路官方头：每请求 x-client-request-id + accept: application/json�
   assert.equal(second["x-stainless-helper-method"], undefined, "非流式请求不带 helper-method")
   assert.equal(second["x-client-request-id"], "11111111-2222-4333-8444-555555555555", "宿主带合法 UUID 时沿用")
   assert.notEqual(second["x-client-request-id"], second["x-phanthy-session"])
+})
+
+test("熔断后 403 循环零出站：终局封禁命中即停，不换票、不重发", async () => {
+  const account = "acct-403-halt-loop"
+  readyInstallation(account)
+  const { fetchImpl, hits } = server({
+    "/v1/messages": () =>
+      json(
+        { error: { code: "account_banned", message: "当前账户已被封禁，请加微信群联系客服处理" } },
+        403,
+      ),
+  })
+  const plugin = await PhanthyCodeAuthPlugin({}, { fetch: fetchImpl })
+  const loader = await plugin.auth.loader(async () => authOf(account))
+
+  const res = await loader.fetch(MSG_URL, { method: "POST", body: "{}" })
+  assert.equal(res.status, 403)
+  assert.equal(hits(SUMMARY_PATH), 0, "识别到终局封禁后不得再换票（refreshInferenceToken 零出站）")
+  assert.equal(hits("/v1/messages"), 1, "终局封禁后不得重发原请求")
+  const afterBan = hits("/v1/messages")
+  await assert.rejects(() => loader.fetch(MSG_URL, { method: "POST", body: "{}" }), /终局/)
+  assert.equal(hits("/v1/messages"), afterBan, "熔断期内 403 循环零出站")
+  clearHalt(account)
 })

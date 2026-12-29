@@ -56,6 +56,41 @@ export function readJson(file, fallback = null) {
   return state.ok ? state.value ?? fallback : fallback
 }
 
+/** 同步短延迟（重命名重试用）；Atomics.wait 不可用时退化为忙等，绝不抛错。 */
+function sleepSync(ms) {
+  if (!(ms > 0)) return
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      // 忙等兜底
+    }
+  }
+}
+
+/**
+ * 原子重命名：Windows 上目标文件被占用时 renameSync 会抛 EPERM / EBUSY（甚至 EACCES），
+ * 旧实现一次失败就整体写失败（saveInstallation 502 且无重试）。这里对这几种可重试码做
+ * 有限次退避重试，保持「临时文件 + rename」的原子写语义；不可重试码立即抛出。
+ */
+export function renameWithRetry(tmp, file, { retries = 5, baseDelayMs = 10, rename = renameSync } = {}) {
+  let lastError
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      rename(tmp, file)
+      return true
+    } catch (error) {
+      lastError = error
+      const code = String(error?.code ?? "")
+      if (!(code === "EPERM" || code === "EBUSY" || code === "EACCES" || code === "ENOTEMPTY")) break
+      if (attempt === retries) break
+      sleepSync(baseDelayMs * (attempt + 1))
+    }
+  }
+  throw lastError
+}
+
 export function writeJson(file, value) {
   let tmp = null
   try {
@@ -64,7 +99,7 @@ export function writeJson(file, value) {
     if (process.platform !== "win32") chmodSync(dirname(file), 0o700)
     tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
     writeFileSync(tmp, JSON.stringify(value), { mode: 0o600, flag: "wx" })
-    renameSync(tmp, file)
+    renameWithRetry(tmp, file)
     return true
   } catch {
     if (tmp) {

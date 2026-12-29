@@ -13,7 +13,7 @@ const { TOKEN_PATH } = await import("../src/oauth.mjs")
 const { PROFILE_PATH } = await import("../src/phanthy-api.mjs")
 const { createInviteStore } = await import("../src/invite.mjs")
 const { createInviteSourceStore } = await import("../src/invite-source.mjs")
-const { PRODUCT_EVENTS_PATH } = await import("../src/product-events.mjs")
+const { PRODUCT_EVENTS_PATH, resetProductEventBudget } = await import("../src/product-events.mjs")
 
 const OPTION_KEY = "invite_mode"
 
@@ -129,6 +129,10 @@ function storeFile() {
 
 
 function resetStore() {
+  // 产品事件日预算是进程内全局态（按 事件+UTC日+账号 计数）：同一测试文件里多次登录
+  // 共用同一个假 access token，不清零会把 5 次/日的 login_succeeded 配额提前耗尽，
+  // 导致后面的登录流程断言「有 login_succeeded 埋点」时静默丢事件。
+  resetProductEventBudget()
   rmSync(storeFile(), { force: true })
   try {
     for (const name of readdirSync(CACHE_DIR)) {
