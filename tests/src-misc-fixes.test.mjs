@@ -73,10 +73,16 @@ test("decodeRegOutput：按 OEM 码页解码 GBK 路径，不产生 U+FFFD（UTF
 
 test("cleanWindowsPath：剥引号、展开 %VAR%、去 DisplayIcon 序号、兼容 REG_EXPAND_SZ、拒非盘符", () => {
   assert.equal(cleanWindowsPath('"C:\\Program Files\\PhanthyWork\\"'), "C:\\Program Files\\PhanthyWork")
-  assert.equal(
-    cleanWindowsPath("%ProgramFiles%\\PhanthyWork"),
-    `${process.env.ProgramFiles}\\PhanthyWork`,
-  )
+  // %VAR% 展开：用测试自设的确定性变量，不依赖 Windows 专有 env（CI 跑在 Linux，
+  // process.env.ProgramFiles 不存在会让期望值变成 "undefined\\…" 而误判）。
+  const probeKey = "MAGPIE_CLEANPATH_PROBE"
+  const probeVal = "Z:\\probe"
+  process.env[probeKey] = probeVal
+  try {
+    assert.equal(cleanWindowsPath(`%${probeKey}%\\PhanthyWork`), `${probeVal}\\PhanthyWork`)
+  } finally {
+    delete process.env[probeKey]
+  }
   assert.equal(cleanWindowsPath("C:\\path\\icon.exe, 3"), "C:\\path\\icon.exe")
   assert.equal(cleanWindowsPath("\\\\server\\share\\x"), "\\\\server\\share\\x")
   assert.equal(cleanWindowsPath("not-a-drive-path"), "")
