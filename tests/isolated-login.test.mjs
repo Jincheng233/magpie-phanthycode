@@ -441,21 +441,37 @@ function loopbackServers() {
   })
 }
 
-test("authorize：openIsolatedLogin 抛异常 → 退回默认浏览器（opened:false），callback 收尾关掉 loopback", async () => {
+test("authorize：openIsolatedLogin 抛异常 → 退回默认浏览器（opened:false），换票失败保留 loopback 供重贴、成功后收尾关掉", async () => {
   const home = mkdtempSync(join(tmpdir(), "pw-l2-"))
   const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
   process.env.HOME = home
   process.env.USERPROFILE = home
   try {
     const { PhanthyCodeAuthPlugin } = await import(`../index.mjs?l2=${Date.now()}`)
+    const calls = []
+    let tokenCalls = 0
     const plugin = await PhanthyCodeAuthPlugin(
       {},
       {
         isolatedLogin: async () => {
           throw new Error("boom-browser")
         },
-        fetch: async () => {
-          throw new TypeError("authorize 异常路径不该发任何请求")
+        fetch: async (url, init) => {
+          calls.push({ url: String(url), init })
+          if (new URL(String(url)).pathname === "/oauth/token") {
+            tokenCalls += 1
+            if (tokenCalls === 1) {
+              return new Response(JSON.stringify({ error: "invalid_grant" }), {
+                status: 400,
+                headers: { "content-type": "application/json" },
+              })
+            }
+            return new Response(
+              JSON.stringify({ access_token: "access-oauth-retry", refresh_token: "refresh-oauth-retry", expires_in: 1800 }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            )
+          }
+          return new Response("{}", { status: 200, headers: { "content-type": "application/json" } })
         },
       },
     )
@@ -468,15 +484,29 @@ test("authorize：openIsolatedLogin 抛异常 → 退回默认浏览器（opened
     assert.match(result.url, /\/oauth\/authorize\?/, "必须交回可打开的授权地址")
     assert.equal(result.opened, false, "没开成隔离窗口 ⇒ 让宿主自己打开")
     assert.equal(typeof result.callback, "function")
+    assert.equal(calls.length, 0, "authorize 阶段不得发任何云端请求")
 
     const failed = await result.callback("bad-code")
     assert.equal(failed.type, "failed")
+    assert.equal(tokenCalls, 1, "code 无效时打了一次换票端点并被拒绝")
+
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(
+      loopbackServers().length,
+      baseline + 1,
+      "官方 @100064329：换票失败时保留 loopback 与 state，允许 10 分钟内重新粘贴 code#state",
+    )
+
+    // 重贴正确授权信息 → 换票成功，此时才收尾关掉 loopback
+    const success = await result.callback("retry-code")
+    assert.equal(success.type, "success", `重贴后应成功：${success.error ?? ""}`)
+    assert.ok(calls.some((c) => new URL(c.url).pathname === "/oauth/token"))
 
     await new Promise((resolve) => setTimeout(resolve, 50))
     assert.equal(
       loopbackServers().length,
       baseline,
-      "异常路径必须 listener.close()：残留的 127.0.0.1 Server 会吊住进程直到 300s 超时",
+      "成功路径必须 listener.close()：残留的 127.0.0.1 Server 会吊住进程直到 10 分钟超时",
     )
   } finally {
     if (previous.HOME === undefined) delete process.env.HOME

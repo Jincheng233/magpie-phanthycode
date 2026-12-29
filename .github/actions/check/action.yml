@@ -4,7 +4,7 @@ author: magpie-PhanthyCode
 
 # 用法（在同一个仓库里）：
 #
-#   - uses: actions/checkout@v4
+#   - uses: actions/checkout@v7
 #   - uses: ./.github/actions/check
 #     with:
 #       target: .

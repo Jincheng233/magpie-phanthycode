@@ -5,21 +5,15 @@
  * identity 覆盖原文件 —— 同一台机器换设备，账号侧可能直接进 desktop_installation_conflict
  * 终态（PROTOCOL-INFERENCE §十二）。所以必须把「没有记录」和「这次读不出来」分开。
  */
-import test, { after } from "node:test"
+import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-chan-b-store-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
+const home = useTempHome("pw-chan-b-store-")
 
 const { readJson, readJsonState, writeJson } = await import("../src/store.mjs")
-
-after(() => {
-  rmSync(home, { recursive: true, force: true })
-})
 
 test("readJsonState：文件不存在是 missing —— 这才是真的「没有记录」", () => {
   const file = join(home, "nope", "nothing.json")

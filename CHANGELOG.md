@@ -1,5 +1,58 @@
 # 更新记录
 
+## 1.0.8 — 2026-12-29
+
+按官方安装包明文 JS 与本机 sidecar 自解析结果补齐防封接线，核心是把推理侧 403/401 恢复、终局封禁熔断、
+时钟偏移、后台出站节奏与产品事件对齐官方桌面客户端。门槛：`npm test`（`node --test --import ./tests/helpers/network-guard.mjs`，
+实测 802 个用例全过）；`node scripts/check.mjs` **65 项全过**；`check-ua.mjs` / `check-error-codes.mjs` /
+`check-docs.mjs` / `privacy-scan.mjs` 全绿；`contract-diff.mjs --constants-only` 四项常量无漂移。
+
+### 推理与恢复
+
+- **403 `request_not_authorized` 换票预算**（`index.mjs`）：严格按 `error.code` 判定（不再做正文子串匹配），
+  最多 4 次、每次冷却 20s、总预算 45s，尊重 `Retry-After` 并透传 `x-phanthy-lease-reason`；
+  单飞+3s 短回放（回放窗口随冷却缩放）。
+- **401 桥内刷新**（`index.mjs`）：新建 `oauth401Lock` + 复用 `refreshLock.run` 的 `renewOAuthAccess()`，
+  仅在明确登录失效 401 时刷一次 OAuth、用新 `authorization` 重签 12 段 canonical 并重发原请求一次，不循环重试。
+- **时钟偏移与预检**（`src/production-auth.mjs` / `src/phanthy-api.mjs` / `index.mjs`）：
+  `requestInferenceToken` 返回校时结果并持久化 `clockSkewMs`；`timestampNow(Date.now, clockSkewMs)` 参与每次签名；
+  `desktopSessionState()` 在过期 / 偏移 / 公钥失配时提前换票。
+- **终局封禁熔断**（`src/account-halt.mjs`）：`isTerminalBan` 命中后 `markHalt` 落盘 24h，
+  `loader` / `usage` / `checkin` / `refresh` 全部 `assertNotHalted`，映射 `CODES.accountDisabled`。
+
+### 协议、常量与节奏
+
+- **端点级头集**（`src/api.mjs` `headersFor`）：catalog 2 头、signed 8 头（不注入数据面 UA / 来源头）、data 5 头；
+  `registerDevice` 用 signed + `TIMEOUT.activity`（12s）；非 JSON 错误不回显原文。
+- **SDK 常量本机自解析**（`src/client-version.mjs` `resolveSdkConstants()`）：env → 本机 `claude-sidecar.exe`
+  有限窗口扫描 → 内置基线回落；SDK `0.80.0` / Runtime `v24.3.0` / CLI `2.1.92` / codeo `0.2.23`。
+- **会话与请求 ID 归一**（`index.mjs`）：`chat.headers` 与推理面只发进程内 UUID，不透传宿主非 UUID 会话串；
+  `x-request-id` 只认入站 `x-phanthy-request`。
+- **后台出站预算**（`src/outbound-budget.mjs`）：`warmDevice` / 活动行 / 邀请码采集按账号限预算。
+- **产品事件 4 类**（`src/product-events.mjs`）：`login_succeeded` / `app_daily_active` /
+  `message_sent` / `api_request_failed`，按日/分钟节流；测试注入假请求器默认不收后台遥测。
+- **路线 B 隔离**（`src/persona.mjs`）：`PHANTHY_PERSONA=codeo` 切 `phanthy-codeo/0.2.23`、
+  `x-phanthy-product: phanthy_code`、12 字段设备头，零 proof / 零 Stainless；`assertNoPersonaMixing` 防混搭。
+- `MAX_IP_CANDIDATES = 256`（官方 `Or4()` 口径）。
+
+### 门禁与文档
+
+- `scripts/check.mjs` 新增 15 项防封接线静态门禁（50 → 65）；`scripts/contract-diff.mjs` 新增四项官方常量差分；
+  新增 `tests/anti-ban-wiring.test.mjs`、`tests/src-hardening.test.mjs`、`tests/check-contract.test.mjs`。
+- `PROTOCOL-INFERENCE.md` §十八之二与 `README.md` 同步最终口径。
+
+### 门禁与脚本加固
+
+- `scripts/contract-diff.mjs` 拆成 `--constants-only`（CI/release 安全默认、漂移 exit 2）与 `--contract <file>`（显式快照，缺文件打印用法而非 exit 1）；
+  官方常量基线集中到 `scripts/official-constants.mjs`，与 `check.mjs` 单一真源。
+- `extract-contract.py` 去掉 30KB 单章硬截断，路径改由参数或 `MAGPIE_EXE` 环境变量给出；契约内部标识符白名单改为可维护常量 + 可选配置。
+- `scripts/check.mjs` 统一词法扫描（模板字符串 `${...}` 内注释、调用点、对象字面量顶层键），`aside`/`resetsAt` 改为同对象字面量内判定并兼容 `YYYY/MM/DD`，TTY 才输出 ANSI 颜色；config.website 改读 ROOT 下的 `package.json`。
+- `scripts/check-error-codes.mjs` 去模块级可变状态、相对路径报行、R5 严格校验 401 分支 `x-magpie-sign-in: kept` 实际值、R9 只认测试里的真实字符串字面量、预计算行号避免 O(n²)。
+- `scripts/check-ua.mjs` 词法级注释剥离、动态 UA 标识符向上追溯赋值（解析不出保留 warn）、`pathToFileURL` 判定主入口、官方 Bun `1.3.x` 版本形状放行。
+- `scripts/privacy-scan.mjs` 去掉超长行跳过，改 4000 字符 / 80 字符重叠滑窗，图标 base64 按文件 + 键名白名单屏蔽；`scripts/check-docs.mjs` 只取紧邻首张表并支持可选 root 参数。
+- `scripts/check-maintenance.mjs` 支持 `--offline` / `--remote`（按 origin 自动选择，离线零网络等待）、严格 CHANGELOG 标题正则、历史 tag 缺口标为提示而当前版本缺 tag 仍为阻断。
+- `.github/workflows/release.yml` / `ci.yml` 补 `check-docs.mjs`、`privacy-scan.mjs`、`contract-diff.mjs --constants-only`；`scorecard.yml` 启用真身仓库守卫并升级 `ossf/scorecard-action@v2.6.0`；`check-actions.mjs` 并发查询 + 磁盘缓存。
+
 ## 1.0.7 — 2026-12-28
 
 封号定位后的关键修复：1.0.6 补回 7 个 `X-Stainless-*` 时把 `Runtime-Version` 直接取了宿主

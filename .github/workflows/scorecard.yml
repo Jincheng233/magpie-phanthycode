@@ -28,7 +28,7 @@ jobs:
   analysis:
     name: Scorecard analysis
     # 只在真身仓库跑；派生 / fork 一律跳过（否则派生者的 CI 会长期红）
-    if: false  # 派生插件仓库不跑 Scorecard（本仓库无远端；要开就换成自己的 owner/repo）
+    if: github.repository == 'nircikt/magpie-phanthycode'  # 只在真身仓库跑；派生 / fork 一律跳过
     runs-on: ubuntu-latest
     permissions:
       security-events: write # 上传 SARIF
@@ -43,7 +43,7 @@ jobs:
           persist-credentials: false
 
       - name: "Run analysis"
-        uses: ossf/scorecard-action@v2.5.0
+        uses: ossf/scorecard-action@v2.6.0
         with:
           results_file: results.sarif
           results_format: sarif

@@ -33,6 +33,34 @@ export const BASE_PROBED_AT = "2026-12-28"
 export const CLIENT_VERSION_ENV = "PHANTHY_CLIENT_VERSION"
 export const DISABLE_LOCAL_PROBE_ENV = "PHANTHY_DISABLE_LOCAL_PROBE"
 
+/**
+ * 官方 SDK / 运行时 / CLI 版本基线（2026-12-28 由 2.56.3 安装包 claude-sidecar.exe 实测）。
+ * 这些常量与 BASE_CLIENT_VERSION 一样只在本地探测不到时兜底，不作为唯一真源。
+ */
+export const BASE_SDK_VERSION = "0.80.0"
+export const BASE_SDK_RUNTIME_VERSION = "v24.3.0"
+export const BASE_CLAUDE_CLI_VERSION = "2.1.92"
+export const BASE_INFERENCE_UA = "claude-cli/2.1.92 (external, cli)"
+export const BASE_CODEX_UA = "phanthy-codeo/0.2.23"
+
+export const SDK_VERSION_ENV = "PHANTHY_SDK_VERSION"
+export const SDK_RUNTIME_VERSION_ENV = "PHANTHY_SDK_RUNTIME_VERSION"
+export const INFERENCE_UA_ENV = "PHANTHY_INFERENCE_UA"
+export const CODEX_UA_ENV = "PHANTHY_CODEX_UA"
+export const SIDECAR_PATH_ENV = "PHANTHY_SIDECAR_PATH"
+
+/**
+ * 本机 sidecar 二进制扫描窗口与体积上限（零网络，出错一律回落基线）。
+ * 导入期只扫前 4MB，并按 64KB 分块流式扫描（带 512B 跨块重叠），
+ * 避免一次读 32MB 再 toString("latin1") 做全局正则阻塞启动。
+ */
+export const SIDECAR_SCAN_WINDOW_BYTES = 4 * 1024 * 1024
+export const MAX_SIDECAR_SIZE_BYTES = 256 * 1024 * 1024
+export const SDK_PROBE_TTL_MS = 5 * 60_000
+export const SDK_PROBE_CHUNK_BYTES = 64 * 1024
+export const SDK_PROBE_NEGATIVE_TTL_MS = 30_000
+export const LOCAL_PROBE_NEGATIVE_TTL_MS = 30_000
+
 /** 版本号形状：2.56.3，允许 2 / 3 / 4 段，允许 -beta.1 这类后缀 */
 const VERSION_PATTERN = /^\d{1,3}(?:\.\d{1,3}){1,3}(?:[-+][0-9A-Za-z.-]{1,32})?$/
 
@@ -184,7 +212,18 @@ export function clientInstallCandidates(env = process.env, platform = process.pl
   return out
 }
 
-let localProbeCache = { at: 0, version: "" }
+function localProbeKey(env, platform) {
+  return JSON.stringify([
+    platform,
+    env[CLIENT_VERSION_ENV] ?? "",
+    env[DISABLE_LOCAL_PROBE_ENV] ?? "",
+    env.LOCALAPPDATA ?? "",
+    env.PROGRAMFILES ?? "",
+    env["PROGRAMFILES(X86)"] ?? "",
+  ])
+}
+
+let localProbeCache = { key: "", at: 0, version: "" }
 
 /**
  * 探测本机已安装的官方客户端版本。结果缓存 5 分钟（探测是几十毫秒的文件读，
@@ -193,7 +232,9 @@ let localProbeCache = { at: 0, version: "" }
 export function readLocalClientVersion({ env = process.env, platform = process.platform, now = Date.now } = {}) {
   if (String(env[DISABLE_LOCAL_PROBE_ENV] ?? "") === "1") return ""
   const current = Number(now())
-  if (localProbeCache.version && current - localProbeCache.at < LOCAL_PROBE_TTL_MS) {
+  const key = localProbeKey(env, platform)
+  const ttl = localProbeCache.version ? LOCAL_PROBE_TTL_MS : LOCAL_PROBE_NEGATIVE_TTL_MS
+  if (localProbeCache.key === key && localProbeCache.at > 0 && current - localProbeCache.at < ttl) {
     return localProbeCache.version
   }
   let version = ""
@@ -206,13 +247,13 @@ export function readLocalClientVersion({ env = process.env, platform = process.p
     version = platform === "darwin" ? readPlistClientVersion(file) : readPeClientVersion(file)
     if (version) break
   }
-  localProbeCache = { at: current, version }
+  localProbeCache = { key, at: current, version }
   return version
 }
 
 /** 测试用：清掉本机探测缓存 */
 export function resetLocalVersionCache() {
-  localProbeCache = { at: 0, version: "" }
+  localProbeCache = { key: "", at: 0, version: "" }
 }
 
 /**
@@ -230,4 +271,260 @@ export function resolveClientVersion({ env = process.env, platform = process.pla
 export function dataUserAgent(version) {
   const text = normalizeVersion(version) || BASE_CLIENT_VERSION
   return `phanthy-code-cli/${text}`
+}
+
+/** SDK 版本号：0.80.0；只接受 x.y.z 形状，避免把二进制里的任意数字当版本 */
+export function normalizeSdkVersion(value) {
+  const text = String(value ?? "").trim()
+  return VERSION_PATTERN.test(text) ? text : ""
+}
+
+/** Bun 的 Node 兼容 process.version：v24.3.0；只接受合理的 Node 主版本 */
+export function normalizeRuntimeVersion(value) {
+  const text = String(value ?? "").trim()
+  if (!/^v\d{1,3}\.\d{1,3}\.\d{1,3}(?:[-+][0-9A-Za-z.-]{1,16})?$/.test(text)) return ""
+  const major = Number(text.slice(1).split(".")[0])
+  return major >= 18 && major <= 30 ? text : ""
+}
+
+/** 官方 CLI 推理 UA：claude-cli/<KQ> (external, cli)；只认官方形状，不接受任意 UA 注入 */
+export function parseInferenceUa(value) {
+  const text = String(value ?? "").trim()
+  const match = /^claude-cli\/(\d{1,3}(?:\.\d{1,3}){1,3}) \(external, cli\)$/.exec(text)
+  if (!match || !normalizeSdkVersion(match[1])) return null
+  return { ua: text, version: match[1] }
+}
+
+/** 路线 B（phanthy-codeo）UA：phanthy-codeo/<x.y.z> */
+export function normalizeCodeoUa(value) {
+  const text = String(value ?? "").trim()
+  const match = /^phanthy-codeo\/(\d{1,3}(?:\.\d{1,3}){1,3})$/.exec(text)
+  if (!match || !normalizeSdkVersion(match[1])) return ""
+  return text
+}
+
+/**
+ * 在 claude-sidecar.exe 的有限窗口字节里解析官方常量。
+ * 对齐 2.56.3 安装包实测的 `qU="0.80.0"`、`KQ="2.1.92"`、`"v24.3.0"`、
+ * `claude-cli/<KQ> (external, cli)` 形态；只返回命中的字段，坏值一律丢弃。
+ * @param {Buffer|string} buf
+ * @returns {{sdkVersion?: string, runtimeVersion?: string, claudeCliVersion?: string, inferenceUa?: string, codeoUa?: string}}
+ */
+export function scanSidecarConstants(buf) {
+  if (!buf) return {}
+  const text = Buffer.isBuffer(buf) ? buf.toString("latin1") : String(buf)
+  if (text.length < 16) return {}
+  const out = {}
+
+  const sdk = /\bqU\s*=\s*["'](\d{1,3}(?:\.\d{1,3}){1,3}(?:[-+][0-9A-Za-z.-]{1,16})?)["']/.exec(text)
+  if (sdk) {
+    const version = normalizeSdkVersion(sdk[1])
+    if (version) out.sdkVersion = version
+  }
+
+  const cli = /\bKQ\s*=\s*["'](\d{1,3}(?:\.\d{1,3}){1,3}(?:[-+][0-9A-Za-z.-]{1,16})?)["']/.exec(text)
+  if (cli) {
+    const version = normalizeSdkVersion(cli[1])
+    if (version) out.claudeCliVersion = version
+  }
+
+  const ua = /claude-cli\/(\d{1,3}(?:\.\d{1,3}){1,3}) \(external, cli\)/.exec(text)
+  if (ua) {
+    const parsed = parseInferenceUa(`claude-cli/${ua[1]} (external, cli)`)
+    if (parsed) {
+      out.inferenceUa = parsed.ua
+      if (!out.claudeCliVersion) out.claudeCliVersion = parsed.version
+    }
+  }
+
+  // Bun 内嵌的 process.version 以 `"v24.3.0"` 字符串常量出现多次；选出现次数最多的合理值。
+  const counts = new Map()
+  for (const m of text.matchAll(/["']v(\d{1,3}\.\d{1,3}\.\d{1,3})["']/g)) {
+    const version = normalizeRuntimeVersion(`v${m[1]}`)
+    if (!version) continue
+    counts.set(version, (counts.get(version) ?? 0) + 1)
+  }
+  let best = ""
+  let bestCount = 0
+  for (const [version, count] of counts) {
+    if (count > bestCount) {
+      best = version
+      bestCount = count
+    }
+  }
+  if (best) out.runtimeVersion = best
+
+  const codeo = /phanthy-codeo\/(\d{1,3}(?:\.\d{1,3}){1,3})/.exec(text)
+  if (codeo) {
+    const ua = normalizeCodeoUa(`phanthy-codeo/${codeo[1]}`)
+    if (ua) out.codeoUa = ua
+  }
+  return out
+}
+
+/** 本机官方 sidecar 的有限候选路径；支持 PHANTHY_SIDECAR_PATH 显式注入 */
+export function sidecarCandidates(env = process.env, platform = process.platform) {
+  const out = []
+  const push = (value) => {
+    const text = String(value ?? "").trim()
+    if (text && !out.includes(text)) out.push(text)
+  }
+  push(env[SIDECAR_PATH_ENV])
+  for (const install of clientInstallCandidates(env, platform)) {
+    const dir = path.dirname(install)
+    push(path.join(dir, "claude-sidecar.exe"))
+    push(path.join(dir, "resources", "claude-sidecar.exe"))
+    push(path.join(dir, "resources", "app", "claude-sidecar.exe"))
+    push(path.join(dir, "bin", "claude-sidecar.exe"))
+  }
+  if (platform !== "win32") {
+    push(path.join(os.homedir(), ".phanthy", "claude-sidecar"))
+  }
+  return out
+}
+
+function sdkCacheKey(env, platform, scanFile) {
+  return JSON.stringify([
+    platform,
+    String(scanFile ?? ""),
+    env[SIDECAR_PATH_ENV] ?? "",
+    env[DISABLE_LOCAL_PROBE_ENV] ?? "",
+    env[LOCALAPPDATA_KEY] ?? "",
+    env[PROGRAMFILES_KEY] ?? "",
+    env[PROGRAMFILES_X86_KEY] ?? "",
+  ])
+}
+
+const LOCALAPPDATA_KEY = "LOCALAPPDATA"
+const PROGRAMFILES_KEY = "PROGRAMFILES"
+const PROGRAMFILES_X86_KEY = "PROGRAMFILES(X86)"
+
+let sdkLocalCache = { key: "", at: 0, result: null }
+
+/**
+ * 同步读本机 claude-sidecar.exe 的有限窗口并解析常量。
+ * 5 分钟正缓存 / 30 秒负缓存、4MB 扫描窗口、64KB 流式分块、256MB 体积上限；
+ * 缓存键包含 PHANTHY_SIDECAR_PATH / platform 等 env；任何异常都当「没读到」，绝不抛错或阻塞。
+ */
+export function readLocalSdkConstants({
+  env = process.env,
+  platform = process.platform,
+  now = Date.now,
+  scanFile,
+} = {}) {
+  if (String(env[DISABLE_LOCAL_PROBE_ENV] ?? "") === "1") return {}
+  const current = Number(now())
+  const key = sdkCacheKey(env, platform, scanFile)
+  const hasResult = Boolean(sdkLocalCache.result && Object.keys(sdkLocalCache.result).length > 0)
+  const ttl = hasResult ? SDK_PROBE_TTL_MS : SDK_PROBE_NEGATIVE_TTL_MS
+  if (sdkLocalCache.key === key && sdkLocalCache.at > 0 && current - sdkLocalCache.at < ttl) {
+    return sdkLocalCache.result
+  }
+  let result = {}
+  try {
+    const files = scanFile ? [scanFile] : sidecarCandidates(env, platform)
+    let reads = 0
+    for (const file of files) {
+      if (reads >= 2) break
+      let stat
+      try {
+        stat = fs.statSync(file)
+        if (!stat.isFile() || stat.size > MAX_SIDECAR_SIZE_BYTES) continue
+      } catch {
+        continue
+      }
+      let fd = null
+      try {
+        fd = fs.openSync(file, "r")
+        const window = Math.min(stat.size, SIDECAR_SCAN_WINDOW_BYTES)
+        const chunk = Math.max(1024, SDK_PROBE_CHUNK_BYTES)
+        const overlap = 512
+        const buf = Buffer.allocUnsafe(chunk + overlap)
+        let offset = 0
+        let local = {}
+        while (offset < window) {
+          const want = Math.min(chunk, window - offset)
+          // 从上一段尾部 overlap 字节处开始读，保证跨块边界的常量不会被切开。
+          const readAt = Math.max(0, offset - overlap)
+          const got = fs.readSync(fd, buf, 0, want + overlap, readAt)
+          if (got <= 0) break
+          local = { ...scanSidecarConstants(buf.subarray(0, got)), ...local }
+          offset += want
+          if (readAt + got < window) break
+          if (local.sdkVersion && local.runtimeVersion && local.inferenceUa && local.claudeCliVersion && local.codeoUa) {
+            break
+          }
+        }
+        reads += 1
+        result = { ...local, ...result }
+        if (result.sdkVersion && result.runtimeVersion && result.inferenceUa) break
+      } catch {
+      } finally {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd)
+          } catch {
+          }
+        }
+      }
+    }
+  } catch {
+    result = {}
+  }
+  sdkLocalCache = { key, at: current, result }
+  return result
+}
+
+/** 测试用：清掉 SDK 常量本机探测缓存 */
+export function resetSdkConstantsCache() {
+  sdkLocalCache = { key: "", at: 0, result: null }
+}
+
+/**
+ * 解析官方 SDK 头与双 persona UA 的真值（同步、零网络）。
+ * 按字段优先级：环境变量 → 本机 sidecar 有限窗口扫描 → 内置基线。
+ * @returns {{sdkVersion: string, runtimeVersion: string, claudeCliVersion: string, inferenceUa: string, codeoUa: string, source: "env"|"local"|"base", sources: object}}
+ */
+export function resolveSdkConstants({
+  env = process.env,
+  platform = process.platform,
+  now = Date.now,
+  scanFile,
+} = {}) {
+  const envInference = parseInferenceUa(env[INFERENCE_UA_ENV])
+  const overrides = {
+    sdkVersion: normalizeSdkVersion(env[SDK_VERSION_ENV]),
+    runtimeVersion: normalizeRuntimeVersion(env[SDK_RUNTIME_VERSION_ENV]),
+    claudeCliVersion: envInference?.version ?? "",
+    inferenceUa: envInference?.ua ?? "",
+    codeoUa: normalizeCodeoUa(env[CODEX_UA_ENV]),
+  }
+  const allFromEnv = Object.values(overrides).every(Boolean)
+  const local = allFromEnv ? {} : readLocalSdkConstants({ env, platform, now, scanFile })
+
+  const baseline = {
+    sdkVersion: BASE_SDK_VERSION,
+    runtimeVersion: BASE_SDK_RUNTIME_VERSION,
+    claudeCliVersion: BASE_CLAUDE_CLI_VERSION,
+    inferenceUa: BASE_INFERENCE_UA,
+    codeoUa: BASE_CODEX_UA,
+  }
+  const sources = {}
+  const result = {}
+  for (const key of Object.keys(baseline)) {
+    if (overrides[key]) {
+      result[key] = overrides[key]
+      sources[key] = "env"
+    } else if (local[key]) {
+      result[key] = local[key]
+      sources[key] = "local"
+    } else {
+      result[key] = baseline[key]
+      sources[key] = "base"
+    }
+  }
+  const source = Object.values(sources).includes("env")
+    ? "env"
+    : Object.values(sources).includes("local") ? "local" : "base"
+  return { ...result, source, sources }
 }

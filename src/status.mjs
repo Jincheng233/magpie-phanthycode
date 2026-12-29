@@ -1,12 +1,14 @@
+import { MAX_BODY_PREFIX_BYTES, readPrefix } from "./body-read.mjs"
+
 const MONEY =
   /(?:积分|点数|余额|额度|配额|钱包)[^。．!！\n]{0,10}(?:不足|用尽|耗尽|不够|已用完|为零|为 ?0)|(?:不足|用尽|耗尽|不够)[^。．!！\n]{0,6}(?:积分|点数|余额|额度)|欠费|请充值|需要充值|充值通道|充值后|insufficient\s+(?:credit|credits|balance|funds?|points?|quota)|(?:credit|credits|balance|funds?|points?|quota)\s+(?:is\s+|are\s+)?(?:insufficient|exhausted|empty|zero|too\s+low)|out\s+of\s+(?:credits?|funds?|points?|balance|quota)|no\s+(?:credits?|balance|quota)(?:\s+(?:left|remaining))?|insufficient_quota|exceeded\s+your\s+current\s+quota/i
 
 const NO_CREDITS = /insufficient_credits|out\s+of\s+credits|credits\s+exhausted/i
 
-const MODEL_ENTITLEMENT =
+export const MODEL_ENTITLEMENT =
   /model_not_allowed|model_not_entitled|not\s+(?:allowed|permitted)\s+for\s+(?:this|your)\s+plan|not\s+in\s+(?:your|the)\s+plan|不在(?:你的|当前)?套餐内|(?:该|此)?模型[^。．!！\n]{0,12}套餐/i
 
-const PLAN_REQUIRED =
+export const PLAN_REQUIRED =
   /missing_or_expired_plan|\bplan_required\b|no\s+active\s+plan|not\s+subscribed|subscription\s+required|missing_entitlement|套餐(?:已)?到期|未订阅|无可用套餐/i
 
 const ACCOUNT_DISABLED =
@@ -63,6 +65,18 @@ export function isChannelDown(text) {
 
 export function isModelUnserved(text) {
   return MODEL_UNSERVED.test(String(text ?? ""))
+}
+
+/** 模型/套餐/额度级拒绝的统一排除项（401 不能据此杀账号） */
+export function isEntitlementRefusal(text) {
+  const t = String(text ?? "")
+  return (
+    isModelUnserved(t) ||
+    isMoneyRefusal(t) ||
+    MODEL_ENTITLEMENT.test(t) ||
+    PLAN_REQUIRED.test(t) ||
+    /(?:premium|paid|upgrade|subscription|pro|plus)\s+(?:token|plan|quota|credit|model)|model[^。．!！\n]{0,60}(?:requires?|needs?|need)[^。．!！\n]{0,30}(?:token|plan|subscription|credit|quota|upgrade)|模型[^。．!！\n]{0,30}(?:需要|需|要求)[^。．!！\n]{0,20}(?:付费|高级|套餐|会员|token)/i.test(t)
+  )
 }
 
 export function classifyRefusal(status, text) {
@@ -130,7 +144,7 @@ export async function rewriteRefusal(response, { statuses = DEFAULT_REFUSAL_STAT
 
   let text
   try {
-    text = await response.clone().text()
+    text = await readPrefix(response.clone(), MAX_BODY_PREFIX_BYTES)
   } catch {
     return response
   }

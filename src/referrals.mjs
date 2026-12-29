@@ -5,7 +5,7 @@ import { INVITE_SHARE_PREFIX, referralShareUrl as deriveShareUrl } from "./invit
 import { installationIdFromPublicKey } from "./installation-id.mjs"
 import { trustedUrlOf } from "./origin.mjs"
 import { request } from "./phanthy-api.mjs"
-import { randomNonce, signCanonical, timestampNow } from "./proof.mjs"
+import { DESKTOP_NONCE_BYTES, randomNonce, signCanonical, timestampNow } from "./proof.mjs"
 import { isRegistrationBlocked } from "./production-auth.mjs"
 
 export const REFERRAL_ME_PATH = "/api/oauth/referrals/me"
@@ -197,16 +197,20 @@ export function pickPrimarySlot(codes) {
   return best
 }
 
-export function referralCodeIdempotencyKey(installationId, now = Date.now) {
+/**
+ * 官方 `activityStore` 的邀请码幂等键固定为 `referral-code:<installationId>`，
+ * 不带时间戳；带时间戳会让每次重试都被当成新请求，撞幂等/限流风控。
+ */
+export function referralCodeIdempotencyKey(installationId) {
   const id = typeof installationId === "string" ? installationId.trim() : ""
   if (!id) throw new TypeError("referralCodeIdempotencyKey: installationId 必须是非空字符串")
-  return `${REFERRAL_CODE_PREFIX}:${id}:${nowMs(now)}`
+  return `${REFERRAL_CODE_PREFIX}:${id}`
 }
 
 export function classifyReferralError({ status, body } = {}) {
   const rawStatus = Number(status)
   const s = Number.isFinite(rawStatus) ? Math.trunc(rawStatus) : 0
-  const rawCode = body && typeof body === "object" ? body?.error?.code : ""
+  const rawCode = body && typeof body === "object" ? body?.error?.code ?? body?.code : ""
   const upstream = typeof rawCode === "string" && UPSTREAM_ERROR_CODES.has(rawCode.trim()) ? rawCode.trim() : ""
 
   if (s >= 200 && s < 300) return { failure: "invalid_response", status: s }
@@ -270,6 +274,8 @@ export async function fetchReferralMe(auth, { fetchImpl, signal, timeout = REFER
 
 export async function fetchReferralCode(
   auth,
+  // idempotencyAt 保留仅为兼容旧调用方：官方邀请码幂等键固定为 referral-code:<installationId>，
+  // 与时间窗口无关；签名时间戳仍由 now 给出。
   { record, fetchImpl, signal, now, idempotencyAt, nonce, timeout = REFERRAL_TIMEOUT_MS, me: providedMe } = {},
 ) {
   if (!isDeviceRegistered(record)) return { ok: false, reason: "device_required" }
@@ -299,8 +305,7 @@ export async function fetchReferralCode(
   let idempotencyKey
   let privateKey
   try {
-    const keyAt = idempotencyAt === undefined ? at : nowMs(idempotencyAt)
-    idempotencyKey = referralCodeIdempotencyKey(record.installationId, keyAt)
+    idempotencyKey = referralCodeIdempotencyKey(record.installationId)
     privateKey = identityPrivateKey(record)
   } catch {
     return { ok: false, reason: "failed", failure: "internal", status: 0 }
@@ -320,7 +325,7 @@ export async function fetchReferralCode(
         installationId: record.installationId,
         idempotencyKey,
         timestamp: timestampNow(() => at),
-        nonce: nonce ?? randomNonce(),
+        nonce: nonce ?? randomNonce(DESKTOP_NONCE_BYTES),
         sign: (canonical) => signCanonical(privateKey, canonical),
       },
     })

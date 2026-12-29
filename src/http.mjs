@@ -1,7 +1,13 @@
 import os from "node:os"
 
-import { isAccountDisabled, isModelUnserved } from "./status.mjs"
-import { BASE_CLIENT_VERSION, dataUserAgent, resolveClientVersion } from "./client-version.mjs"
+import { MAX_BODY_PREFIX_BYTES, readPrefix } from "./body-read.mjs"
+import { isAccountDisabled, isEntitlementRefusal } from "./status.mjs"
+import {
+  BASE_CLIENT_VERSION,
+  dataUserAgent,
+  resolveClientVersion,
+  resolveSdkConstants,
+} from "./client-version.mjs"
 
 export const CODES = Object.freeze({
   signInRequired: "sign_in_required",
@@ -41,17 +47,27 @@ export const OFFICIAL_BASE_VERSION = BASE_CLIENT_VERSION
 
 export const OFFICIAL_DATA_UA = dataUserAgent(OFFICIAL_APP_VERSION)
 
-export const OFFICIAL_INFERENCE_UA = "claude-cli/2.1.92 (external, cli)"
+/** 官方 SDK / 运行时 / CLI 常量：环境变量 → 本机 claude-sidecar.exe → 内置基线（同步、零网络） */
+const RESOLVED_SDK_CONSTANTS = resolveSdkConstants()
+export const SDK_CONSTANTS_SOURCE = RESOLVED_SDK_CONSTANTS.source
+
+export const OFFICIAL_INFERENCE_UA = RESOLVED_SDK_CONSTANTS.inferenceUa
+
+/** 路线 B（phanthy-codeo.exe）UA：与数据面 OFFICIAL_UA、A 路推理 UA 都不同 */
+export const OFFICIAL_CODEX_UA = "phanthy-codeo/0.2.23"
 
 export const OFFICIAL_UA = OFFICIAL_DATA_UA
 
 export const OFFICIAL_CLIENT_SOURCE = "desktop"
 
+/** 官方 SDK 在 Node/Bun 分支固定带的浏览器直连允许头（sidecar 的 9 头删除清单不含它） */
+export const OFFICIAL_DANGEROUS_DIRECT_BROWSER_ACCESS = "true"
+
 /**
  * 官方内嵌的 Anthropic SDK 版本。2026-12-28 从 2.56.3 安装包里的 claude-sidecar.exe 实测：
  * SDK 常量 `qU = "0.80.0"`，sidecar 用它构造 X-Stainless-* 头并原样转发到云端。
  */
-export const OFFICIAL_SDK_PACKAGE_VERSION = "0.80.0"
+export const OFFICIAL_SDK_PACKAGE_VERSION = RESOLVED_SDK_CONSTANTS.sdkVersion
 
 /**
  * 官方 2.56.3 安装包内 Bun v1.3.14 的 `process.version`（二进制内 6 处 "v24.3.0" 常量）。
@@ -62,7 +78,7 @@ export const OFFICIAL_SDK_PACKAGE_VERSION = "0.80.0"
  * 于是每条推理请求都带一个官方客户端不可能发出的运行时版本，等于自报非官方。
  * 1.0.7 改为钉住官方真值（与客户端版本基线同源；后续官方换 Bun 时同步更新）。
  */
-export const OFFICIAL_SDK_RUNTIME_VERSION = "v24.3.0"
+export const OFFICIAL_SDK_RUNTIME_VERSION = RESOLVED_SDK_CONSTANTS.runtimeVersion
 
 /** @anthropic-ai/sdk 的 uK_()：process.platform → X-Stainless-OS */
 function stainlessOs(platform) {
@@ -93,7 +109,7 @@ function stainlessArch(arch) {
  * 官方 SDK 每次请求都发的 X-Stainless-* 头（照抄 @anthropic-ai/sdk 的 $Sb() node 分支）。
  *
  * 1.0.5 之前按 `x-stainless-` 前缀把它们**全删**了 —— 那是从「官方是 Bun 编译的 CLI」推出来的，
- * 实测是反的：sidecar 的 CLI 就是用 @anthropic-ai/sdk 发请求，这 7 个头每次都进云端。
+ * 实测是反的：sidecar 的 CLI 就是用 @anthropic-ai/sdk 发请求，这 8 个头每次都进云端。
  * 现在改成「丢弃宿主带来的（magpie 用 @ai-sdk/anthropic，那份版本号与官方不同），自己按官方真值发」。
  *
  * Runtime 报 "node" 而不是 "bun"：官方 vSb() 只认 Deno / EdgeRuntime / [object process]，
@@ -101,7 +117,7 @@ function stainlessArch(arch) {
  * Runtime-Version 钉住官方安装包对应 Bun 的 `process.version`（v24.3.0），**不取宿主**
  * `process.version`（magpie 宿主 Bun 1.5.0 的 v26.12.1 与官方 2.56.3 的 Bun 1.3.14 不一致）。
  *
- * 不发 `x-stainless-timeout`：官方只在传了 client timeout 时才带，本插件不设这个语义。
+ * `x-stainless-timeout: 600`：官方 @anthropic-ai/sdk 默认 10 分钟超时，每次推理请求都带。
  */
 export function officialSdkHeaders(proc = process) {
   return {
@@ -112,6 +128,27 @@ export function officialSdkHeaders(proc = process) {
     "x-stainless-runtime": "node",
     "x-stainless-runtime-version": OFFICIAL_SDK_RUNTIME_VERSION,
     "x-stainless-retry-count": "0",
+    "x-stainless-timeout": "600",
+  }
+}
+
+/**
+ * 官方 A 路（sidecar 推理面）的完整固定头集。
+ *
+ * 2026-12-29 复核 2.56.3 安装包确认：推理面**不发** `x-phanthy-cli-device`；
+ * 设备头只出现在 auto-router 候选探测（6 字段）与 codeo B 路（12 字段），
+ * 两条路径互斥。旧版本在推理面与数据面都塞 `x-phanthy-cli-device`，
+ * 且与官方 auto-router 的 `cliVersion:"2.1.92"` / 不过滤 IP 的字段不自洽。
+ */
+export function inferenceHeaders() {
+  return {
+    "content-type": "application/json",
+    "user-agent": OFFICIAL_INFERENCE_UA,
+    "anthropic-dangerous-direct-browser-access": OFFICIAL_DANGEROUS_DIRECT_BROWSER_ACCESS,
+    ...officialSdkHeaders(),
+    "x-app": "cli",
+    "x-phanthy-client-source": OFFICIAL_CLIENT_SOURCE,
+    "x-phanthy-client-version": currentClientVersion(),
   }
 }
 
@@ -120,23 +157,18 @@ export function currentClientVersion() {
   return OFFICIAL_APP_VERSION
 }
 
-const MAX_IP_CANDIDATES = 4
+export const MAX_IP_CANDIDATES = 256
 
-function isUsableIpv4(address) {
+/** 只做 IPv4 形状校验（4 段十进制且每段 0–255），不按用途过滤回环 / APIPA / internal */
+function isIpv4Shape(address) {
   const text = String(address ?? "").trim()
-  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(text)) return false
-  if (text.startsWith("127.")) return false
-  if (text.startsWith("169.254.")) return false
-  if (text.startsWith("0.")) return false
-  return text !== "255.255.255.255"
+  const parts = text.split(".")
+  return parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)
 }
 
 /**
- * x-phanthy-cli-device 里的 ipCandidates。
- *
- * 官方客户端报的是本机 IPv4 列表；插件曾经把回环 / APIPA(169.254) 也带上，
- * 服务端看到「桌面端 + 只有 127.0.0.1」等于自报「这是个没联网的脚本」。
- * 这里只保留真实网卡的 IPv4，去重后按网卡顺序取前 4 个（不用 Set 排序，保持稳定）。
+ * x-phanthy-cli-device 里的 ipCandidates（官方 auto-router `Or4()` 原始口径：不过滤 IP）。
+ * 该头默认不再外发；仅当通过 `PHANTHY_SEND_DEVICE_HEADER=1` 做活体对照时才启用。
  */
 export function deviceIpCandidates(interfaces = os.networkInterfaces()) {
   const out = []
@@ -146,9 +178,8 @@ export function deviceIpCandidates(interfaces = os.networkInterfaces()) {
         // Node 18+ 是字符串 "IPv4"，更早是数字 4，两种都认
         const family = row?.family
         if (family !== "IPv4" && family !== 4 && family !== "4") continue
-        if (row?.internal === true) continue
         const address = String(row?.address ?? "").trim()
-        if (!isUsableIpv4(address)) continue
+        if (!isIpv4Shape(address)) continue
         if (out.includes(address)) continue
         out.push(address)
         if (out.length >= MAX_IP_CANDIDATES) return out
@@ -159,12 +190,13 @@ export function deviceIpCandidates(interfaces = os.networkInterfaces()) {
   return out
 }
 
+/** 官方 auto-router `Or4()` 的 6 字段设备头口径（cliVersion 是 Claude CLI 版本 2.1.92） */
 export function officialDeviceHeader({
   platform = process.platform,
   arch = process.arch,
   release = os.release(),
   interfaces = os.networkInterfaces(),
-  clientVersion = OFFICIAL_APP_VERSION,
+  clientVersion = "2.1.92",
 } = {}) {
   return Buffer.from(
     JSON.stringify({
@@ -204,8 +236,6 @@ export function baseHeaders(extra = {}) {
     "user-agent": OFFICIAL_UA,
     "x-app": "cli",
     "x-phanthy-client-source": OFFICIAL_CLIENT_SOURCE,
-    "x-phanthy-client-version": OFFICIAL_APP_VERSION,
-    "x-phanthy-cli-device": defaultDeviceHeader(),
     accept: "application/json",
     ...extra,
   }
@@ -263,50 +293,7 @@ export function errorText(body) {
   return parts.join(" · ").slice(0, 400)
 }
 
-export async function readPrefix(res, limit = 65_536, { idleMs = 2000 } = {}) {
-  const max = Number(limit)
-  if (!res?.body || !Number.isFinite(max) || max <= 0) return ""
-  let reader
-  try {
-    reader = res.body.getReader()
-  } catch {
-    return ""
-  }
-  const chunks = []
-  let total = 0
-  let timer = null
-  const wait = Math.max(1, Number(idleMs) || 2000)
-  // 空闲看门狗：每轮 read 与一个 idle Promise 竞争，只有真实 chunk 到达才进入下一轮（=续期）。
-  // 首字节后 idle 不能让 403 换票探测（或整个推理请求）永久挂死。
-  const idle = () => new Promise((resolve) => {
-    timer = setTimeout(() => resolve(true), wait)
-    if (timer && typeof timer.unref === "function") timer.unref()
-  })
-  try {
-    while (total < max) {
-      const raced = await Promise.race([
-        reader.read().then((r) => ({ r })),
-        idle().then(() => ({ idle: true })),
-      ])
-      if (timer) { clearTimeout(timer); timer = null }
-      if (raced.idle) break
-      const { done, value } = raced.r
-      if (done) break
-      const buf = Buffer.from(value)
-      const take = Math.min(buf.length, max - total)
-      if (take > 0) chunks.push(buf.subarray(0, take))
-      total += take
-      if (take < buf.length) break
-    }
-  } catch {
-  } finally {
-    if (timer) clearTimeout(timer)
-    try {
-      void reader.cancel().catch(() => {})
-    } catch {}
-  }
-  return Buffer.concat(chunks).toString("utf8")
-}
+export { MAX_BODY_PREFIX_BYTES, readPrefix }
 
 export function abortSignal(signal, timeoutMs) {
   if (signal) return signal
@@ -324,13 +311,21 @@ export function retryAfter(response, attempt = 0, { now = Date.now } = {}) {
   return Math.min(60_000, Math.max(1000, Number.isFinite(seconds) ? seconds * 1000 : fallback))
 }
 
+/**
+ * 真正的鉴权失效文案（与「模型需要 premium token / 套餐额度」这类带 token 字样的业务错区分）。
+ * 注意：401 混有模型错误但明确写出 invalid token / session expired 时，仍按登录失效处理。
+ */
+const AUTH_FAILURE_TEXT =
+  /unauthor(?:ized|ization)?|invalid[_ -]?(?:token|access|credential|api[_ -]?key|session|grant)|(?:token|access|session|登录)[^。．!！\n]{0,16}(?:已)?(?:expired|invalid|失效|过期)|expired[_ -]?(?:token|access|session)|not[_ -]?logged[_ -]?in|login[_ -]?required|登录(?:已)?失效|请(?:重新)?登录|未登录|csrf|bad[_ -]?credentials|authentication\s+failed|invalid_grant/i
+
 export function isLoginBroken(status, body) {
   const text = errorText(body).toLowerCase()
   if (isAccountDisabled(text)) return false
   if (Number(status) === 401) {
-    const authish = /token|key|session|login|登录/.test(text)
-    if (authish) return true
-    return !isModelUnserved(text)
+    const authFailure = AUTH_FAILURE_TEXT.test(text)
+    // 先排除模型/额度/套餐级错误：只有同时出现明确鉴权失效文案才允许判登录失效。
+    if (isEntitlementRefusal(text)) return authFailure
+    return authFailure || !text
   }
   if (Number(status) === 403) return /not_logged_in|login|session|csrf|登录|未登录/.test(text)
   return false

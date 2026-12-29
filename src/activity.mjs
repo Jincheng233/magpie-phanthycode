@@ -30,10 +30,42 @@ export function rewardsPath() {
   return `${REWARDS_PATH}${REWARDS_DAILY_QUERY}`
 }
 
+/**
+ * 官方 `activityStore` 的签到资格门：
+ * `feature_flags.daily_enabled`、`daily.status === "eligible_today"` 与 `reward_status`，
+ * 与 `server_date` 一起决定是否应该 POST claim。避免在明显不可领时反复打领取接口。
+ */
+export function dailyEligibilityOf(rewards, { now = Date.now, offsetMinutes = ACTIVITY_TZ_OFFSET_MINUTES } = {}) {
+  const raw = rewards?.raw && typeof rewards.raw === "object" ? rewards.raw : {}
+  const daily = raw.daily && typeof raw.daily === "object" ? raw.daily : {}
+  const flags = raw.feature_flags && typeof raw.feature_flags === "object" ? raw.feature_flags : {}
+  const rewardStatus = String(raw.reward_status ?? "").trim()
+  const status = String(daily.status ?? "").trim()
+  const serverDate = rewards?.serverDate || (typeof daily.server_date === "string" ? daily.server_date : "")
+  if (rewardStatus === "rejected") {
+    return { eligible: false, reason: "reward_rejected", serverDate }
+  }
+  if (flags.daily_enabled === false) {
+    return { eligible: false, reason: "daily_disabled", serverDate }
+  }
+  // 未知 status 一律 fail-closed：绝不因为上游改了枚举就默认放行 claim。
+  if (status && status !== "eligible_today" && status !== "eligible") {
+    return { eligible: false, reason: status, serverDate }
+  }
+  if (dailyLoginReward(rewards, { now, offsetMinutes })) {
+    return { eligible: false, reason: "already_claimed", serverDate }
+  }
+  return { eligible: true, reason: "", serverDate: serverDate || dayKeyOf(now(), offsetMinutes) }
+}
+
 export function readRewards(body) {
   const value = body && typeof body === "object" ? body : {}
   const wallet = value.wallet && typeof value.wallet === "object" ? value.wallet : {}
-  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null)
+  // null / undefined / 空串 / 布尔一律视为「未上报」（null），不能变成 0 或 1 参与路由与额度判断。
+  const num = (v) =>
+    v === null || v === undefined || v === "" || typeof v === "boolean"
+      ? null
+      : Number.isFinite(Number(v)) ? Number(v) : null
   const campaigns = (Array.isArray(value.campaigns) ? value.campaigns : [])
     .filter((c) => c && typeof c === "object")
     .map((c) => ({
@@ -159,7 +191,8 @@ export function createDailyActivity({
   }
 
   async function status(auth, installation) {
-    const sign = signOf(installation, `status:${installation?.installationId ?? ""}:${dayKeyOf(now(), offsetMinutes)}`)
+    // 官方 GET /api/oauth/rewards 不带 idempotency-key，canonical 第 7 段为空串。
+    const sign = signOf(installation, "")
     if (!sign) return { outcome: "inactive", reason: "device_not_registered", rewards: null }
     try {
       const res = await request({ path: rewardsPath(), method: "GET", auth, sign })

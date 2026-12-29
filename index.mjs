@@ -17,6 +17,7 @@
 //   ③ refresh 的返回值是**合并**进旧记录的 —— 没给旧字段就等于把它们清空。
 
 import { ApiError, TIMEOUT, asSignInExpired, isAuthFailure } from "./src/api.mjs"
+import { assertNotHalted, isTerminalBan, markHalt } from "./src/account-halt.mjs"
 import { catalogEntries } from "./src/catalog.mjs"
 import { createCatalogCache } from "./src/catalog-cache.mjs"
 import {
@@ -38,19 +39,36 @@ import {
   readInstallation,
   saveInstallation,
 } from "./src/device-key.mjs"
-import { ensureInstallationReady, isInstallationReady, refreshInferenceToken } from "./src/production-auth.mjs"
+import {
+  clockSkewMsOf,
+  desktopSessionState,
+  ensureInstallationReady,
+  isInstallationReady,
+  refreshInferenceToken,
+} from "./src/production-auth.mjs"
 import { launchIsolatedLogin } from "./src/isolated-login.mjs"
 import { detectLocalLogin, readImportedAccess, summarizeDetection } from "./src/local-import.mjs"
 import {
   CODES,
-  OFFICIAL_CLIENT_SOURCE,
   OFFICIAL_INFERENCE_UA,
-  currentClientVersion,
   defaultDeviceHeader,
   isLoginBroken,
-  officialSdkHeaders,
+  inferenceHeaders,
   readPrefix,
 } from "./src/http.mjs"
+import {
+  DEFAULT_MAX_CALLS,
+  createOutboundBudget,
+  DEFAULT_WINDOW_MS,
+} from "./src/outbound-budget.mjs"
+import {
+  assertNoPersonaMixing,
+  codeoInferenceHeaders,
+  officialCodeoDeviceHeader,
+  PERSONA_B,
+  resolvePersona,
+} from "./src/persona.mjs"
+import { fireProductEvent, PRODUCT_EVENTS } from "./src/product-events.mjs"
 import { createInviteSourceStore, parseInviteShareCode } from "./src/invite-source.mjs"
 import { buildInviteLoginUrl, createInviteStore, fetchReferralState } from "./src/invite.mjs"
 import { readPreferredUid } from "./src/preferred.mjs"
@@ -62,11 +80,18 @@ import {
   isCredentialRejected,
   refreshAccessToken,
 } from "./src/oauth.mjs"
-import { generatePkce, randomState, startLoopback } from "./src/oauth-pkce.mjs"
+import {
+  generatePkce,
+  hasRecentSuccess,
+  parseAuthorizationCodeInput,
+  randomState,
+  recordLoginSuccess,
+  startLoopback,
+} from "./src/oauth-pkce.mjs"
 import { assertTrustedUrl } from "./src/origin.mjs"
 import { fetchCatalog, fetchProfile, request as phanthyRequest } from "./src/phanthy-api.mjs"
 import { RESUME_CSP, RESUME_PATH, openInProfile, renderResumePage } from "./src/resume-window.mjs"
-import { createDailyActivity, dailyLoginReward, dailyLoginStreak } from "./src/activity.mjs"
+import { createDailyActivity, dailyEligibilityOf, dayKeyOf, dailyLoginReward, dailyLoginStreak } from "./src/activity.mjs"
 import { ACTIVITY_WINDOW_NAME, activityDisplayOf, activityStateOf } from "./src/activity-report.mjs"
 import {
   importPrivateKey,
@@ -96,6 +121,24 @@ const ANTHROPIC_VERSION = "2023-06-01"
  * 宿主自己带了 session 头时以宿主的为准，这里只补缺。
  */
 const SESSION_ID = randomRequestId()
+
+/** 官方 sidecar `xy()` 对 403 换票只认精确 error.code，不做正文模糊匹配 */
+function isRequestNotAuthorized(text) {
+  try {
+    const body = JSON.parse(String(text ?? ""))
+    return String(body?.error?.code ?? body?.code ?? "") === "request_not_authorized"
+  } catch {
+    return false
+  }
+}
+
+/** 自定义 Retry-After（秒）钳到官方 20s 冷却窗口内 */
+function retryAfterSecondsOf(response) {
+  const raw = response?.headers?.get?.("retry-after")
+  if (raw == null) return undefined
+  const seconds = Number(String(raw).trim())
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined
+}
 
 const SIGN_IN_EXPIRED_MESSAGE =
   "登录已失效：refresh_token 被服务端拒绝。若是登录过期，请重新登录；" +
@@ -155,7 +198,7 @@ const RESUME_NOTE =
   "如果 40 秒后还在等，插件会在同一个独立窗口里多开一页「继续授权」：它会先自动试一次，" +
   "不成功就点页面上的按钮（只对刚登录的那个账号有效，换号请回 magpie 重新点「+」）。"
 
-// 官方桥的语义是「删掉固定的 8 个头，其余原样转发」（PROTOCOL-INFERENCE.md「官方转发三步」），
+// 官方桥的语义是「删掉固定的 9 个头，其余原样转发」（PROTOCOL-INFERENCE.md「官方转发三步」），
 // 所以这里不是白名单，而是「删掉官方一定不会带、或带上就等于自报非官方客户端」的那些：
 //   · 逐跳头 / fetch 自己管的长度类头
 //   · 认证类（插件要重新写）
@@ -165,6 +208,9 @@ const RESUME_NOTE =
 //   · 宿主侧的 x-stainless-*（magpie 用 @ai-sdk/anthropic，那份 SDK 版本与官方内嵌的 0.80.0 不同，
 //     带上等于在指纹里写「我不是那个二进制」）；官方真值改由 officialSdkHeaders() 自己发
 //   · x-phanthy-session **不丢**：官方桥只删 9 个头，其中没有它，桌面端注入的会话 id 是原样转发到云端的
+//   · anthropic-dangerous-direct-browser-access **不丢**：官方 SDK 固定发 true，插件按真值补发
+//   · anthropic-beta / x-anthropic-beta / x-app-server / x-request-id / x-claude-code-session-id：
+//     宿主这些值与官方 CLI 不自洽，统一由插件按官方口径生成
 const HOST_HEADERS_TO_DROP = [
   "host",
   "connection",
@@ -178,7 +224,11 @@ const HOST_HEADERS_TO_DROP = [
   "x-api-key",
   "user-agent",
   "accept-language",
-  "anthropic-dangerous-direct-browser-access",
+  "anthropic-beta",
+  "x-anthropic-beta",
+  "x-app-server",
+  "x-request-id",
+  "x-claude-code-session-id",
   "x-phanthy-desktop-session",
   "x-phanthycode-session",
   "x-phanthy-proof-signature",
@@ -188,16 +238,52 @@ const HOST_HEADERS_TO_DROP = [
 
 const HOST_HEADER_PREFIXES_TO_DROP = ["x-stainless-", "sec-", "cf-", "x-forwarded-", "x-real-ip"]
 
-/** 换票重试之间的退避：250ms → 500ms，再叠 0–125ms 抖动，避免所有请求踩同一个节奏 */
-const INFERENCE_RETRY_BASE_MS = 250
+/**
+ * 官方 403 `request_not_authorized` 换票预算：最多 4 次、20s 冷却、45s 总预算
+ * （claude-sidecar.exe `mnr=4`、`Wnr=20000`、`lnr=45000`）。
+ */
+const INFERENCE_MAX_RETRIES = 4
+// 允许测试/诊断用环境变量缩短冷却；生产默认钉死官方 20s / 45s。
+const INFERENCE_COOLDOWN_MS = Number(process.env.PHANTHY_INFERENCE_COOLDOWN_MS) > 0
+  ? Number(process.env.PHANTHY_INFERENCE_COOLDOWN_MS)
+  : 20_000
+const INFERENCE_RETRY_BUDGET_MS = Number(process.env.PHANTHY_INFERENCE_RETRY_BUDGET_MS) > 0
+  ? Number(process.env.PHANTHY_INFERENCE_RETRY_BUDGET_MS)
+  : 45_000
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)))
+/** OAuth refresh 429/5xx 退避：3 次，5s → 300s 负缓存 */
+const REFRESH_MAX_RETRIES = 3
+
+/**
+ * 退避等待：带可选 `signal`，取消时立即以 AbortError 结束，不再睡满最长 20s。
+ * 防封上这保证「宿主已经取消的对话」不会继续占用出站节奏与重试预算。
+ */
+function sleep(ms, signal) {
+  const wait = Math.max(0, ms)
+  if (signal?.aborted) {
+    const aborted = new Error("请求已取消")
+    aborted.name = "AbortError"
+    return Promise.reject(aborted)
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, wait)
+    function onAbort() {
+      clearTimeout(timer)
+      const aborted = new Error("请求已取消")
+      aborted.name = "AbortError"
+      reject(aborted)
+    }
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
 }
 
-function inferenceRetryDelay(attempt) {
-  const base = INFERENCE_RETRY_BASE_MS * 2 ** Math.max(0, attempt)
-  return base + Math.floor(Math.random() * (INFERENCE_RETRY_BASE_MS / 2 + 1))
+function inferenceRetryDelay(attempt, retryAfterSeconds) {
+  const explicit = Number(retryAfterSeconds)
+  if (Number.isFinite(explicit) && explicit > 0) return Math.min(INFERENCE_COOLDOWN_MS, explicit * 1000)
+  return INFERENCE_COOLDOWN_MS + Math.floor(Math.random() * 501)
 }
 
 function bearerOf(auth) {
@@ -262,7 +348,105 @@ let referralFetchedFor = ""
   // 官方桥对一次失败只换一次票；插件 1.0.4 之前是「每个失败的请求各自换票」——
   // 一次额度抖动就能在几秒内打出十几个 `POST /api/oauth/activities/summary`，
   // 这是最像脚本的流量形状，也是账号风险最高的一处。
-  const inferenceRenewLock = createRefreshLock({ replayMs: 3_000 })
+  // 官方 3s 短回放；回放窗口不得超过换票冷却，否则 403 连续重试会拿到同一张旧票。
+  const inferenceRenewLock = createRefreshLock({ replayMs: Math.min(3_000, INFERENCE_COOLDOWN_MS) })
+
+  // 后台自发请求（warmDevice / 活动行 / 邀请码采集）按账号限预算，
+  // 避免长跑时打出真人客户端没有的后台请求节奏。
+  const backgroundBudget = createOutboundBudget()
+
+  /**
+   * 后台出站计数到**真实请求**层：一次任务（注册 / 换票 / 活动 / 收码）内部可能发多条
+   * 上游请求，只按任务计数会漏掉实际节奏。这里给每个后台任务包一层 fetch，
+   * 消耗 `${account}:bgFetch` 的滑动窗口预算（默认 5 分钟 12 条），超预算直接
+   * 抛出 `rate_limited`，调用方 catch 后静默跳过 —— 后台任务永远不值得多打一次。
+   */
+  function backgroundFetchFor(account, tag) {
+    return async (url, init) => {
+      if (!backgroundBudget.allow(`${account}:bgFetch`, { limit: DEFAULT_MAX_CALLS })) {
+        throw new ApiError(
+          `后台出站预算已用尽（${tag}）：${DEFAULT_MAX_CALLS} 条 / ${DEFAULT_WINDOW_MS / 60_000} 分钟，本次不发送。`,
+          { status: 429, code: CODES.rateLimited },
+        )
+      }
+      return await fetchImpl(url, init)
+    }
+  }
+
+  // OAuth refresh 的失败负缓存（429/5xx）：同一账号在退避窗口内不重复打 /oauth/token。
+  const refreshCooldown = new Map()
+
+  // 401 桥内刷新的去重锁：并发 401 共用一次 OAuth 续期，不放大 /oauth/token。
+  const oauth401Lock = createRefreshLock({ replayMs: 3_000 })
+
+  // 产品事件节流：app_daily_active 每日一次，message_sent / api_request_failed 60s 一次。
+  const telemetryDay = new Map()
+  const telemetryLast = new Map()
+  const injectedFetch = typeof _options?.fetch === "function"
+
+  function telemetryAllowed() {
+    // 注入假请求器的测试默认不收后台遥测；显式设 PHANTHY_TELEMETRY_TEST=1 可打开验证。
+    return !injectedFetch || process.env.PHANTHY_TELEMETRY_TEST === "1"
+  }
+
+  function fireTelemetryOnce(name, account, { auth, periodMs = 0, detail = {} } = {}) {
+    if (!telemetryAllowed() || !account) return
+    const key = `${account}\n${name}`
+    const now = Date.now()
+    if (name === PRODUCT_EVENTS.appDailyActive) {
+      const day = dayKeyOf(now)
+      if (telemetryDay.get(key) === day) return
+      telemetryDay.set(key, day)
+    } else if (periodMs > 0) {
+      const last = Number(telemetryLast.get(key) ?? 0)
+      if (now - last < periodMs) return
+      telemetryLast.set(key, now)
+    }
+    fireProductEvent(name, { auth: { access: bearerOf(auth) }, fetchImpl, detail })
+  }
+
+  function clockSkewOf(record) {
+    const n = Number(record?.clockSkewMs)
+    if (Number.isFinite(n) && Math.abs(n) <= 300_000) return Math.trunc(n)
+    return clockSkewMsOf({ time: record?.inferenceTokenServerTime })
+  }
+
+  /** OAuth refresh 单飞 + 429/5xx 退避负缓存，供 auth.refresh 与 401 桥内刷新共用 */
+  async function renewOAuthAccess(auth) {
+    if (!auth?.refresh) return undefined
+    assertNotHalted(uidOf(auth))
+    const cooldownUntil = Number(refreshCooldown.get(auth.refresh) ?? 0)
+    if (cooldownUntil > Date.now()) {
+      throw new ApiError(
+        `refresh_token 刚被限流，退避至 ${new Date(cooldownUntil).toISOString()} 后再试，避免继续打 /oauth/token`,
+        { status: 429, code: CODES.rateLimited },
+      )
+    }
+    let t
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        t = await refreshLock.run(`${PROVIDER}\n${auth.refresh}`, () =>
+          refreshAccessToken({ refreshToken: auth.refresh, base: BASE, fetchImpl }),
+        )
+        refreshCooldown.delete(auth.refresh)
+        break
+      } catch (error) {
+        const status = Number(error?.status ?? 0)
+        const retryable = status === 429 || status >= 500
+        if (!retryable || attempt >= REFRESH_MAX_RETRIES) throw error
+        const raw = error?.body?.retry_after ?? error?.retryAfterRaw
+        const explicit = Number(raw)
+        const backoff = Number.isFinite(explicit) && explicit > 0
+          ? Math.min(300_000, Math.max(5_000, explicit * 1000))
+          : Math.min(300_000, 5_000 * 2 ** attempt)
+        refreshCooldown.set(auth.refresh, Date.now() + backoff)
+        if (attempt >= REFRESH_MAX_RETRIES - 1) throw error
+        await sleep(backoff)
+      }
+    }
+    recordLoginSuccess()
+    return t
+  }
 
   const inviteModeOn = () => {
     try {
@@ -380,6 +564,7 @@ let referralFetchedFor = ""
               },
             })
             let launch = null
+            let exchange = null
             const resumeTimers = []
             const stopResumeTimers = () => {
               while (resumeTimers.length) {
@@ -436,47 +621,64 @@ let referralFetchedFor = ""
                 opened: isolated,
 
                 async callback(code) {
-                  try {
-                    const redirected = typeof code === "string" && code ? { code, state } : await listener.wait()
-                    if (redirected?.state && redirected.state !== state) {
-                      return { type: "failed", error: "state 校验失败（可能有另一个页面撞到了回调端口），请重试" }
-                    }
-                    const token = await exchangeAuthorizationCode({
-                      code: redirected?.code,
-                      state,
-                      codeVerifier: pkce.verifier,
-                      redirectUri: listener.redirectUri,
-                      base: BASE,
-                      fetchImpl,
-                    })
-
-                    const who = await identify(token.access)
-
-                    allocateLocalDevice(who.uid, who.accountScope)
-                    rememberAccountSeen(who)
-
-                    return {
-                      type: "success",
-                      refresh: token.refresh || "",
-                      access: token.access,
-                      expires: token.expires,
-                      accountId: who.accountId,
-                      ...(who.accountId ? { email: who.accountId } : {}),
-                      uid: who.uid,
-                      ...(who.accountScope ? { accountScope: who.accountScope } : {}),
-                      metadata: metadataWithIdentity(undefined, who),
-                    }
-                  } catch (error) {
-                    return { type: "failed", error: String(error?.message ?? error) }
-                  } finally {
-                    stopResumeTimers()
+                  // 官方 pj1.submit() 的去重锁：同一 state 的换票只发一次，并发回调共用同一结果。
+                  if (exchange) return exchange
+                  exchange = (async () => {
+                    let succeeded = false
                     try {
-                      await launch?.close?.()
-                    } catch {}
-                    try {
-                      listener.close()
-                    } catch {}
-                  }
+                      const redirected =
+                        typeof code === "string" && code
+                          ? parseAuthorizationCodeInput(code, state)
+                          : await listener.wait()
+                      if (redirected?.state && redirected.state !== state) {
+                        return { type: "failed", error: "state 校验失败（可能有另一个页面撞到了回调端口），请重试" }
+                      }
+                      const token = await exchangeAuthorizationCode({
+                        code: redirected?.code,
+                        state,
+                        codeVerifier: pkce.verifier,
+                        redirectUri: listener.redirectUri,
+                        base: BASE,
+                        fetchImpl,
+                      })
+
+                      const who = await identify(token.access)
+
+                      allocateLocalDevice(who.uid, who.accountScope)
+                      rememberAccountSeen(who)
+                      recordLoginSuccess()
+                      succeeded = true
+                      fireProductEvent(PRODUCT_EVENTS.loginSucceeded, { auth: { access: token.access }, fetchImpl })
+
+                      return {
+                        type: "success",
+                        refresh: token.refresh || "",
+                        access: token.access,
+                        expires: token.expires,
+                        accountId: who.accountId,
+                        ...(who.accountId ? { email: who.accountId } : {}),
+                        uid: who.uid,
+                        ...(who.accountScope ? { accountScope: who.accountScope } : {}),
+                        metadata: metadataWithIdentity(undefined, who),
+                      }
+                    } catch (error) {
+                      return { type: "failed", error: String(error?.message ?? error) }
+                    } finally {
+                      stopResumeTimers()
+                      if (succeeded) {
+                        try {
+                          await launch?.close?.()
+                        } catch {}
+                        try {
+                          listener.close()
+                        } catch {}
+                      }
+                      // 换票失败时保留 loopback 与 state（官方 @100064329），
+                      // 允许用户在 10 分钟内重新粘贴正确的 code#state；超时/关闭由 listener 自己收尾。
+                      exchange = null
+                    }
+                  })()
+                  return exchange
                 },
               }
             } catch (error) {
@@ -584,10 +786,10 @@ let referralFetchedFor = ""
 
       async refresh(auth) {
         if (!auth?.refresh) return undefined
+        assertNotHalted(uidOf(auth))
         try {
-          const t = await refreshLock.run(`${PROVIDER}\n${auth.refresh}`, () =>
-            refreshAccessToken({ refreshToken: auth.refresh, base: BASE, fetchImpl }),
-          )
+          const t = await renewOAuthAccess(auth)
+          if (!t) return undefined
 
           let accountId = ""
           let accountScope = ""
@@ -621,7 +823,8 @@ let referralFetchedFor = ""
           }
         } catch (error) {
           const text = `${error?.code ?? ""} ${error?.message ?? ""} ${JSON.stringify(error?.body ?? "")}`
-          if (isAccountDisabled(text)) {
+          if (isTerminalBan(text)) {
+            markHalt(uidOf(auth), { reason: text })
             throw new ApiError(
               "账号已被服务端禁用（disabled_account），这不是登录过期 —— " +
                 "重新登录不会恢复；请换号，或联系 PhanthyCode 客服申诉。" +
@@ -663,6 +866,7 @@ let referralFetchedFor = ""
             const fresh = await getAuth()
             const bearer = bearerOf(fresh)
             if (!bearer) throw asSignInExpired(SIGN_IN_EXPIRED_MESSAGE)
+            assertNotHalted(uidOf(fresh))
 
             const method = String(init?.method ?? req?.method ?? "POST").toUpperCase()
             const incoming = new Headers(init?.headers ?? req?.headers ?? {})
@@ -682,17 +886,32 @@ let referralFetchedFor = ""
               })
             }
 
-            const headers = {
-              authorization: `Bearer ${bearer}`,
-              "content-type": "application/json",
-              "anthropic-version": ANTHROPIC_VERSION,
-              "user-agent": OFFICIAL_INFERENCE_UA,
-              // 1.0.6：官方 SDK 的 7 个 X-Stainless-* 头（sidecar 原样转发到云端，1.0.5 之前全被我们删掉）。
-              ...officialSdkHeaders(),
-              "x-app": "cli",
-              "x-phanthy-client-source": OFFICIAL_CLIENT_SOURCE,
-              "x-phanthy-client-version": currentClientVersion(),
-              "x-phanthy-cli-device": defaultDeviceHeader(),
+            const persona = resolvePersona()
+            let headers
+            if (persona === PERSONA_B) {
+              // 路线 B（phanthy-codeo/0.2.23）：无 proof、无 Stainless，12 字段设备头。
+              // 与 A 路互斥，绝不混搭；活体对照完成前默认仍走 A。
+              headers = {
+                authorization: `Bearer ${bearer}`,
+                ...codeoInferenceHeaders({
+                  sessionId: SESSION_ID,
+                  requestId: randomRequestId(),
+                  project: process.env.PHANTHY_CODEX_PROJECT || "",
+                }),
+                "x-phanthy-cli-device": officialCodeoDeviceHeader(),
+              }
+            } else {
+              headers = {
+                authorization: `Bearer ${bearer}`,
+                "anthropic-version": ANTHROPIC_VERSION,
+                // A 路推理面固定头集：官方 SDK 的 8 个 X-Stainless-*（含 Timeout:600）、
+                // 官方推理 UA、dangerous-direct-browser-access、来源/版本；不发 x-phanthy-cli-device。
+                ...inferenceHeaders(),
+                // 仅活体对照时按需开启官方 auto-router 的 6 字段设备头
+                ...(process.env.PHANTHY_SEND_DEVICE_HEADER === "1"
+                  ? { "x-phanthy-cli-device": defaultDeviceHeader() }
+                  : {}),
+              }
             }
             for (const [key, value] of incoming) {
               const lower = key.toLowerCase()
@@ -710,16 +929,21 @@ let referralFetchedFor = ""
             // 删掉 expert-id / skill-names（那两项目前只有 onboarding 证据模式才发），**保留** x-phanthy-session 转发。
             const phanthySession =
               incoming.get("x-phanthy-session") || incoming.get("x-phanthycode-session")
-            if (phanthySession) {
-              headers["x-claude-code-session-id"] = phanthySession
-              if (!headers["x-phanthy-session"]) headers["x-phanthy-session"] = phanthySession
+            if (persona === PERSONA_B) {
+              headers["x-phanthy-session"] = SESSION_ID
+              headers["x-phanthy-request"] = randomRequestId()
+            } else {
+              // 官方 `Y1()` 每会话 UUID；只认进程内稳定 UUID，不把宿主非 UUID 的 sessionID 截断透传。
+              headers["x-claude-code-session-id"] = SESSION_ID
+              if (phanthySession && /^[0-9a-f-]{36}$/i.test(phanthySession)) {
+                headers["x-phanthy-session"] = phanthySession
+              } else {
+                headers["x-phanthy-session"] = SESSION_ID
+              }
               delete headers["x-phanthy-expert-id"]
               delete headers["x-phanthy-skill-names"]
-            } else if (!headers["x-claude-code-session-id"]) {
-              // 宿主没给会话头时补进程级会话 id：官方每条推理请求都带 session id，1.0.5 之前一个都不发。
-              headers["x-claude-code-session-id"] = SESSION_ID
-              headers["x-phanthy-session"] = SESSION_ID
             }
+            assertNoPersonaMixing(headers)
 
             // 取消语义：调用方已取消时，在做任何有副作用的事（设备注册、换推理票）之前就停。
             // 这些请求会写安装状态、消耗一次性 refresh_token，绝不能在预取消下照常发出。
@@ -733,59 +957,84 @@ let referralFetchedFor = ""
             const account = uidOf(fresh)
             if (!account) throw asSignInExpired("凭据缺少账号指纹，请重新登录")
 
-            let installation = readInstallation(account)
-            if (!isInstallationReady(installation)) {
-              installation = await ensureInstallationReady({ account, auth: fresh, fetchImpl })
-            }
-            const inferenceToken = String(installation?.inferenceToken ?? "").trim()
-            if (!inferenceToken) {
-              throw new ApiError("设备注册完成但没拿到 desktop_inference_token", {
-                status: 502,
-                code: "internal_error",
+            let installation = null
+            let inferenceToken = ""
+            let pathname = ""
+            let requestId = ""
+            let sessionId = ""
+            let expertId = ""
+            let skillNames = ""
+            const needsProof = persona !== PERSONA_B
+            if (needsProof) {
+              installation = readInstallation(account)
+              if (!isInstallationReady(installation)) {
+                installation = await ensureInstallationReady({
+                  account,
+                  auth: fresh,
+                  fetchImpl,
+                  signal: callerSignal,
+                })
+              }
+              // 官方 `g2i()` 自检：时钟偏移 / 过期 / 公钥失配时提前换票，不撞 403。
+              let skew = clockSkewOf(installation)
+              const sessionState = desktopSessionState(installation, { clockSkewMs: skew })
+              if (
+                sessionState.state === "expired" ||
+                sessionState.reason === "clock_skew" ||
+                sessionState.reason === "key_mismatch" ||
+                sessionState.reason === "proof_version_mismatch"
+              ) {
+                installation = await inferenceRenewLock.run(`${PROVIDER}\n${account}`, () =>
+                  refreshInferenceToken({ account, auth: fresh, fetchImpl, signal: callerSignal }),
+                )
+                skew = clockSkewOf(installation)
+              }
+              inferenceToken = String(installation?.inferenceToken ?? "").trim()
+              if (!inferenceToken) {
+                throw new ApiError("设备注册完成但没拿到 desktop_inference_token", {
+                  status: 502,
+                  code: "internal_error",
+                })
+              }
+
+              pathname = new URL(url).pathname
+              // 官方桥只在入站带 x-phanthy-request 时才设 x-request-id（canonical 第 9 段）。
+              requestId = incoming.get("x-phanthy-request")?.trim() || ""
+              sessionId = String(headers["x-claude-code-session-id"] ?? "")
+              expertId = String(headers["x-phanthy-expert-id"] ?? "")
+              skillNames = String(headers["x-phanthy-skill-names"] ?? "")
+
+              const timestamp = timestampNow(Date.now, skew)
+              const nonce = randomNonce()
+              const canonical = inferenceCanonical({
+                method,
+                pathname,
+                timestamp,
+                nonce,
+                body,
+                authorization: headers.authorization,
+                inferenceToken,
+                requestId,
+                sessionId,
+                expertId,
+                skillNames,
               })
+              const signature = signCanonical(inferenceKeyOf(installation), canonical)
+
+              if (requestId) headers["x-request-id"] = requestId
+              headers["x-phanthy-desktop-session"] = inferenceToken
+              headers["x-phanthy-proof-timestamp"] = timestamp
+              headers["x-phanthy-proof-nonce"] = nonce
+              headers["x-phanthy-proof-signature"] = signature
             }
 
-            const pathname = new URL(url).pathname
-            // 官方桥只在入站带 x-phanthy-request 时才设 x-request-id
-            // （`o = f.get("x-phanthy-request")?.trim(); if (o) f.set("x-request-id", o)`）。
-            // 1.0.5 及以前宿主没给也凭空造一个 UUID 发出去 —— 官方在这种情况下根本不发这个头，
-            // 而且 canonical 第 9 段的值也会跟着不一样。宿主给了就转发，没给就不发。
-            const requestId =
-              incoming.get("x-phanthy-request")?.trim() || incoming.get("x-request-id") || ""
-            const sessionId = String(headers["x-claude-code-session-id"] ?? "")
-            const expertId = String(headers["x-phanthy-expert-id"] ?? "")
-            const skillNames = String(headers["x-phanthy-skill-names"] ?? "")
-
-            const timestamp = timestampNow()
-            const nonce = randomNonce()
-            const canonical = inferenceCanonical({
-              method,
-              pathname,
-              timestamp,
-              nonce,
-              body,
-              authorization: headers.authorization,
-              inferenceToken,
-              requestId,
-              sessionId,
-              expertId,
-              skillNames,
-            })
-            const signature = signCanonical(inferenceKeyOf(installation), canonical)
-
-            if (requestId) headers["x-request-id"] = requestId
-            headers["x-phanthy-desktop-session"] = inferenceToken
-            headers["x-phanthy-proof-timestamp"] = timestamp
-            headers["x-phanthy-proof-nonce"] = nonce
-            headers["x-phanthy-proof-signature"] = signature
-
-            const send = async () => {
+            const send = async (targetHeaders = headers) => {
               const timeoutSignal = callerSignal ? undefined : AbortSignal.timeout(TIMEOUT.stream)
               return await callUpstream(
                 () =>
                   fetchImpl(url, {
                     method,
-                    headers,
+                    headers: targetHeaders,
                     body,
                     redirect: "manual",
                     signal: callerSignal ?? timeoutSignal,
@@ -796,28 +1045,48 @@ let referralFetchedFor = ""
 
             let res = await send()
 
-            const MAX_INFERENCE_RETRIES = 2
+            let leaseReason = res.headers?.get?.("x-phanthy-lease-reason") ?? ""
+            const retryStarted = Date.now()
             let currentToken = inferenceToken
-            for (let attempt = 0; attempt < MAX_INFERENCE_RETRIES; attempt += 1) {
+            let retryCount = 0
+            for (let attempt = 0; needsProof && attempt < INFERENCE_MAX_RETRIES; attempt += 1) {
               if (res.status !== 403 || callerSignal?.aborted) break
+              if (Date.now() - retryStarted + INFERENCE_COOLDOWN_MS > INFERENCE_RETRY_BUDGET_MS) break
               const peek = await readPrefix(res.clone(), 65_536)
-              if (!/request_not_authorized/.test(peek)) break
+              const headerReason = res.headers?.get?.("x-phanthy-lease-reason") ?? ""
+              const banReason = isTerminalBan(peek)
+                ? peek.slice(0, 200)
+                : isTerminalBan(headerReason)
+                  ? headerReason.slice(0, 200)
+                  : ""
+              if (banReason) {
+                markHalt(account, { reason: banReason })
+                leaseReason = res.headers?.get?.("x-phanthy-lease-reason") ?? leaseReason
+                break
+              }
+              if (!isRequestNotAuthorized(peek)) break
+              leaseReason = headerReason || leaseReason
 
               // 1.0.5：先退避 + 抖动，再**单飞**换票 —— 并发失败共用同一张新票（3 秒内直接回放）。
-              await sleep(inferenceRetryDelay(attempt))
+              try {
+                await sleep(inferenceRetryDelay(attempt, retryAfterSecondsOf(res)), callerSignal)
+              } catch {
+                break
+              }
               if (callerSignal?.aborted) break
               const renewed = await inferenceRenewLock.run(`${PROVIDER}\n${account}`, () =>
                 refreshInferenceToken({
                   account,
                   auth: fresh,
                   fetchImpl,
+                  signal: callerSignal,
                 }),
               )
               const nextToken = String(renewed?.inferenceToken ?? "").trim()
               if (!nextToken || nextToken === currentToken) break
               currentToken = nextToken
 
-              const retryTimestamp = timestampNow()
+              const retryTimestamp = timestampNow(Date.now, clockSkewOf(renewed))
               const retryNonce = randomNonce()
               const retryCanonical = inferenceCanonical({
                 method,
@@ -836,13 +1105,81 @@ let referralFetchedFor = ""
               headers["x-phanthy-proof-timestamp"] = retryTimestamp
               headers["x-phanthy-proof-nonce"] = retryNonce
               headers["x-phanthy-proof-signature"] = signCanonical(inferenceKeyOf(renewed), retryCanonical)
+              // 官方 @anthropic-ai/sdk 每次重试都会递增 x-stainless-retry-count，
+              // 固定 "0" 会让「重试中的请求」带一个官方不可能出现的头组合。
+              retryCount += 1
+              if (persona !== PERSONA_B) headers["x-stainless-retry-count"] = String(retryCount)
 
               await res.body?.cancel().catch(() => {})
               res = await send()
+              leaseReason = res.headers?.get?.("x-phanthy-lease-reason") ?? leaseReason
+            }
+
+            // 401 桥内刷新：官方 Cnr() 在 access token 过期时先刷 OAuth，再重签原请求一次。
+            // 单飞 + 只重试一次，避免把 401 直接丢给宿主触发外层重试风暴。
+            if (res.status === 401 && !callerSignal?.aborted && fresh?.refresh) {
+              const peek = await readPrefix(res.clone(), 65_536)
+              const headerReason = res.headers?.get?.("x-phanthy-lease-reason") ?? ""
+              if (isTerminalBan(peek) || isTerminalBan(headerReason)) {
+                markHalt(account, { reason: (peek || headerReason).slice(0, 200) })
+              } else if (isLoginBroken(401, peek)) {
+                try {
+                  const updated = await oauth401Lock.run(`${PROVIDER}\n${account}`, () =>
+                    renewOAuthAccess(fresh),
+                  )
+                  if (updated?.access && updated.access !== bearer) {
+                    headers.authorization = `Bearer ${updated.access}`
+                    if (needsProof && installation) {
+                      const retryTimestamp = timestampNow(Date.now, clockSkewOf(installation))
+                      const retryNonce = randomNonce()
+                      const retryCanonical = inferenceCanonical({
+                        method,
+                        pathname,
+                        timestamp: retryTimestamp,
+                        nonce: retryNonce,
+                        body,
+                        authorization: headers.authorization,
+                        inferenceToken: currentToken,
+                        requestId,
+                        sessionId,
+                        expertId,
+                        skillNames,
+                      })
+                      headers["x-phanthy-proof-timestamp"] = retryTimestamp
+                      headers["x-phanthy-proof-nonce"] = retryNonce
+                      headers["x-phanthy-proof-signature"] = signCanonical(inferenceKeyOf(installation), retryCanonical)
+                    }
+                    retryCount += 1
+                    if (persona !== PERSONA_B) headers["x-stainless-retry-count"] = String(retryCount)
+                    await res.body?.cancel().catch(() => {})
+                    res = await send()
+                    leaseReason = res.headers?.get?.("x-phanthy-lease-reason") ?? leaseReason
+                  }
+                } catch {
+                  // 刷新失败时把原始 401 交回宿主，由宿主走标准登录失效流程。
+                }
+              }
             }
 
             const classified = await rewriteRefusal(res, { statuses: [400, 401, 402, 403, 422] })
-            return await withSignInHint(classified)
+            fireTelemetryOnce(
+              classified.ok ? PRODUCT_EVENTS.messageSent : PRODUCT_EVENTS.apiRequestFailed,
+              account,
+              { auth: fresh, periodMs: 60_000, detail: { status: classified.status } },
+            )
+            if (leaseReason) {
+              const withReason = new Headers(classified.headers)
+              withReason.set("x-phanthy-lease-reason", leaseReason)
+              return await withSignInHint(
+                new Response(classified.body, {
+                  status: classified.status,
+                  statusText: classified.statusText,
+                  headers: withReason,
+                }),
+                account,
+              )
+            }
+            return await withSignInHint(classified, account)
           },
         }
       },
@@ -853,6 +1190,8 @@ let referralFetchedFor = ""
 
         const usageKey = uidOf(auth)
         if (!usageKey) return { error: "未登录", windows: [] }
+        assertNotHalted(usageKey)
+        fireTelemetryOnce(PRODUCT_EVENTS.appDailyActive, usageKey, { auth })
 
         // 设备身份在后台补齐：推理与签到都要它，而卡片正是用户会先看一眼的地方。
         // 失败不阻塞额度 —— 只是没有那一行活动。
@@ -901,6 +1240,7 @@ let referralFetchedFor = ""
 
         const account = uidOf(auth)
         if (!account) return { outcome: "failed", message: "凭据缺少账号指纹，请重新登录后再签到" }
+        assertNotHalted(account)
 
         const key = `${provider?.id || PROVIDER}\n${account}`
         const outcome = await checkinLock.run(key, async () => {
@@ -926,6 +1266,12 @@ let referralFetchedFor = ""
           if (state.outcome === "ok") {
             const already = claimedFrom(state.rewards, "今日已签到")
             if (already) return already
+            // 官方 activityStore 的资格门：reward_status / feature_flags.daily_enabled /
+            // daily.status 明确不可领时，不发送 POST claim。
+            const gate = dailyEligibilityOf(state.rewards, { now: () => Date.now() })
+            if (!gate.eligible) {
+              return { outcome: "failed", message: `签到失败：今日不可领取（${gate.reason}）` }
+            }
           }
 
           const result = await daily.claim(auth, identity)
@@ -995,8 +1341,9 @@ let referralFetchedFor = ""
 
     "chat.headers": async (input, output) => {
       const id = input?.model?.providerID ?? input?.provider?.info?.id
-      if (id !== PROVIDER || !input?.sessionID) return
-      output.headers[`x-${PROVIDER}-session`] = String(input.sessionID).slice(0, 128)
+      if (id !== PROVIDER) return
+      // 官方 `Y1()` 每会话 UUID；宿主 sessionID 未必是 UUID，不截断透传。
+      output.headers[`x-${PROVIDER}-session`] = SESSION_ID
     },
   }
 
@@ -1039,12 +1386,17 @@ let referralFetchedFor = ""
   async function warmDevice(auth) {
     const account = uidOf(auth)
     if (!account) return null
+    if (!backgroundBudget.allow(`${account}:warmDevice`, { limit: 3 })) return null
     if (isInstallationReady(readInstallation(account))) {
       deviceFailures.delete(account)
       return readInstallation(account)
     }
     try {
-      const record = await ensureInstallationReady({ account, auth, fetchImpl })
+      const record = await ensureInstallationReady({
+        account,
+        auth,
+        fetchImpl: backgroundFetchFor(account, "warmDevice"),
+      })
       deviceFailures.delete(account)
       return record
     } catch (error) {
@@ -1064,11 +1416,18 @@ let referralFetchedFor = ""
 
   // ── 活动（签到状态 / 活动汇总）─────────────────────────────────────────────
 
-  function dailyActivity() {
+  /** 传 account 时走后台出站预算（活动行展示）；签到是用户主动操作，不传。 */
+  function dailyActivity(activityAccount) {
+    const activityFetch = activityAccount
+      ? backgroundFetchFor(activityAccount, "activityWindow")
+      : null
     return createDailyActivity({
       request: async (options) => {
         try {
-          const body = await phanthyRequest({ ...options, fetchImpl })
+          const body = await phanthyRequest({
+            ...options,
+            fetchImpl: activityFetch ?? fetchImpl,
+          })
           return { status: 200, body }
         } catch (error) {
           if (!Number.isFinite(Number(error?.status)) || Number(error.status) === 0) throw error
@@ -1102,6 +1461,7 @@ let referralFetchedFor = ""
   async function activityWindowOf(auth) {
     const account = String(uidOf(auth) ?? "").trim()
     if (!account) return null
+    if (!backgroundBudget.allow(`${account}:activityWindow`, { limit: 6 })) return null
 
     const state = await activityCache.readSWR(`${account}`, () => readActivityState(auth, account), {
       timeoutMs: 6_000,
@@ -1126,7 +1486,7 @@ let referralFetchedFor = ""
       installationId: String(installation.installationId),
       sign: (canonical) => signCanonical(identityKeyOf(installation), canonical),
     }
-    const status = await dailyActivity().status(auth, identity)
+    const status = await dailyActivity(account).status(auth, identity)
     if (status.outcome !== "ok") {
       return { deviceReady: true, error: status.message || status.reason || "活动接口不可用" }
     }
@@ -1316,6 +1676,7 @@ let referralFetchedFor = ""
         if (alreadyTried?.attemptedAt && Date.now() - alreadyTried.attemptedAt < INVITE_HARVEST_INTERVAL_MS) return null
 
         const budget = AbortSignal.timeout(INVITE_HARVEST_TIMEOUT_MS)
+        const harvestFetch = backgroundFetchFor(account, "harvestInviteCode")
         const attemptAt = Date.now()
         const idempotencyAt = persisted?.attemptedAt && attemptAt - persisted.attemptedAt < INVITE_HARVEST_INTERVAL_MS
           ? persisted.attemptedAt
@@ -1328,7 +1689,7 @@ let referralFetchedFor = ""
         }
         try {
           const me = await fetchReferralMe(auth, {
-            fetchImpl,
+            fetchImpl: harvestFetch,
             signal: budget,
             timeout: INVITE_HARVEST_TIMEOUT_MS,
           })
@@ -1348,7 +1709,7 @@ let referralFetchedFor = ""
 
           const result = await fetchReferralCode(auth, {
             record,
-            fetchImpl,
+            fetchImpl: harvestFetch,
             signal: budget,
             idempotencyAt,
             me: me.me,
@@ -1426,16 +1787,24 @@ let referralFetchedFor = ""
     }
   }
 
-  async function withSignInHint(res) {
+  async function withSignInHint(res, account) {
     const status = Number(res?.status)
     if (status !== 401 && status !== 403) return res
 
+    // 上游错误体有界读取，避免恶意/异常的大响应体在 401/403 路径上无限缓冲。
     let text = ""
     try {
-      text = await res.clone().text()
+      text = await readPrefix(res.clone(), 65_536)
     } catch {
       text = ""
     }
+    const leaseReason = res.headers?.get?.("x-phanthy-lease-reason") ?? ""
+    const banReason = isTerminalBan(text)
+      ? text.slice(0, 200)
+      : isTerminalBan(leaseReason)
+        ? leaseReason.slice(0, 200)
+        : ""
+    if (banReason) markHalt(account || "", { reason: banReason })
     if (isLoginBroken(status, text)) return res
 
     const headers = new Headers(res.headers)

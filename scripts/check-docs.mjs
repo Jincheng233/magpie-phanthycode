@@ -4,7 +4,7 @@ import { readFileSync, existsSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import { join, dirname, resolve } from "node:path"
 
-const ROOT = process.cwd()
+const ROOT = resolve(process.argv.slice(2).find((a) => !a.startsWith("--")) ?? ".")
 const VERBOSE = process.argv.includes("--verbose")
 
 const COLORS = {
@@ -65,11 +65,17 @@ const read = (f) => readFileSync(join(ROOT, f), "utf8").replace(/\r\n/g, "\n")
       if (!Number.isFinite(claimed) || claimed < 2) continue
       let rows = 0
       let seenHeader = false
+      let blanks = 0
+      // 只看紧邻标题的首张表：最多隔 1 个空行，不再向下跨段落找后面的表
       for (let j = i + 1; j < lines.length && j < i + 200; j++) {
         const line = lines[j]
-        if (/^\s*$/.test(line)) { if (rows > 0) break; else continue }
+        if (/^\s*$/.test(line)) {
+          if (rows > 0 || ++blanks > 1) break
+          continue
+        }
         if (/^#{1,4}\s/.test(line)) break
         if (!/^\s*\|/.test(line)) { if (rows > 0) break; else continue }
+        if (blanks > 1) break
         if (/^\s*\|[\s:|-]+\|\s*$/.test(line)) { seenHeader = true; continue }
         if (!seenHeader) continue
         rows++

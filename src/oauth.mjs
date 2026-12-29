@@ -1,5 +1,5 @@
 import { BASE } from "./context.mjs"
-import { baseHeaders } from "./http.mjs"
+import { OFFICIAL_UA } from "./http.mjs"
 import { trustedUrlOf } from "./origin.mjs"
 
 export const CLIENT_ID = "phanthy-code-cli"
@@ -20,6 +20,9 @@ export const TOKEN_PATH = "/oauth/token"
 export const CALLBACK_PATH = "/oauth/callback"
 
 export const DEFAULT_EXPIRES_IN = 1800
+
+/** 官方 2.56.3 refresh 续期缺省 `expires_in` 时按 3600s（报告 2.3），换票仍按 1800s（报告 2.2） */
+export const DEFAULT_REFRESH_EXPIRES_IN = 3600
 
 export class OAuthError extends Error {
   constructor(message, { status = 0, code = "", body } = {}) {
@@ -82,7 +85,23 @@ export function refreshForm({ refreshToken, scope = SCOPES } = {}) {
   return form
 }
 
-export function parseTokenResponse(body) {
+/**
+ * 官方 2.56.3 的 refresh_token 续期是 JSON，不是 form-urlencoded
+ * （claude-sidecar.exe `enr()` 与 phanthy-codeo.exe 均一致）：
+ *   Content-Type: application/json / Accept: application/json
+ *   {"grant_type":"refresh_token","refresh_token":...,"client_id":"phanthy-code-cli","scope":...}
+ * authorization_code 换票才继续用 form-urlencoded。
+ */
+export function refreshBody({ refreshToken, scope = SCOPES } = {}) {
+  return {
+    grant_type: "refresh_token",
+    refresh_token: requiredString(refreshToken, "refreshBody: refreshToken"),
+    client_id: CLIENT_ID,
+    scope: Array.isArray(scope) ? scope.join(" ") : String(scope),
+  }
+}
+
+export function parseTokenResponse(body, { defaultExpiresIn = DEFAULT_EXPIRES_IN } = {}) {
   const access = typeof body?.access_token === "string" ? body.access_token.trim() : ""
   if (!access) {
     throw new OAuthError("换票响应里没有 access_token", {
@@ -92,8 +111,15 @@ export function parseTokenResponse(body) {
     })
   }
   const refresh = typeof body?.refresh_token === "string" ? body.refresh_token.trim() : ""
+  if (!refresh) {
+    throw new OAuthError("换票响应里没有 refresh_token，无法自动续期", {
+      status: 200,
+      code: "missing_refresh_token",
+      body,
+    })
+  }
   const expiresIn = Number(body?.expires_in)
-  const ttl = Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : DEFAULT_EXPIRES_IN
+  const ttl = Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : defaultExpiresIn
   return {
     access,
     refresh,
@@ -106,27 +132,39 @@ export function parseTokenResponse(body) {
 export async function requestToken({
   base = BASE,
   form,
+  body,
+  json = false,
   fetchImpl = globalThis.fetch,
   timeoutMs = 20_000,
   signal,
 } = {}) {
   if (typeof fetchImpl !== "function") throw new TypeError("requestToken: fetchImpl 必须是函数")
-  if (!(form instanceof URLSearchParams)) throw new TypeError("requestToken: form 必须是 URLSearchParams")
+  if (json) {
+    if (!body || typeof body !== "object") throw new TypeError("requestToken: json 模式需要 body 对象")
+  } else if (!(form instanceof URLSearchParams)) {
+    throw new TypeError("requestToken: form 必须是 URLSearchParams")
+  }
 
   const url = trustedUrlOf(TOKEN_PATH, { base: trimmedBase(base) }).toString()
   const timeout = AbortSignal.timeout(timeoutMs)
   const res = await fetchImpl(url, {
     method: "POST",
-    headers: baseHeaders({ "content-type": "application/x-www-form-urlencoded" }),
-    body: form.toString(),
+    // 显式钉官方 UA：否则宿主 Bun/Node fetch 会自动补 `user-agent: node` 或 `Bun/x.y`，
+    // 在官方客户端不可能出现的 UA 上再叠一层异常。
+    headers: {
+      "user-agent": OFFICIAL_UA,
+      "content-type": json ? "application/json" : "application/x-www-form-urlencoded",
+      accept: "application/json",
+    },
+    body: json ? JSON.stringify(body) : form.toString(),
     redirect: "manual",
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   })
 
   const text = await res.text()
-  let body
+  let parsed
   try {
-    body = text ? JSON.parse(text) : {}
+    parsed = text ? JSON.parse(text) : {}
   } catch {
     // R10：换票请求体是 form-urlencoded 且带 refresh_token，网关/代理回显原文时片段会进日志与界面，
     // 所以只报形状（content-type + 长度），绝不回显响应体片段。
@@ -139,13 +177,13 @@ export async function requestToken({
   }
 
   if (!res.ok) {
-    const nested = body?.error && typeof body.error === "object" ? body.error : null
-    const code = String(nested?.code ?? body?.error ?? body?.code ?? `http_${res.status}`)
-    const detail = String(nested?.message ?? body?.error_description ?? body?.message ?? "").trim()
-    throw new OAuthError(detail || `换票失败（HTTP ${res.status}）`, { status: res.status, code, body })
+    const nested = parsed?.error && typeof parsed.error === "object" ? parsed.error : null
+    const code = String(nested?.code ?? parsed?.error ?? parsed?.code ?? `http_${res.status}`)
+    const detail = String(nested?.message ?? parsed?.error_description ?? parsed?.message ?? "").trim()
+    throw new OAuthError(detail || `换票失败（HTTP ${res.status}）`, { status: res.status, code, body: parsed })
   }
 
-  return body
+  return parsed
 }
 
 export async function exchangeAuthorizationCode({
@@ -171,12 +209,13 @@ export async function exchangeAuthorizationCode({
 export async function refreshAccessToken({ refreshToken, base = BASE, fetchImpl, timeoutMs, signal } = {}) {
   const body = await requestToken({
     base,
-    form: refreshForm({ refreshToken }),
+    body: refreshBody({ refreshToken }),
+    json: true,
     fetchImpl,
     timeoutMs,
     signal,
   })
-  return parseTokenResponse(body)
+  return parseTokenResponse(body, { defaultExpiresIn: DEFAULT_REFRESH_EXPIRES_IN })
 }
 
 export function isCredentialRejected(error) {

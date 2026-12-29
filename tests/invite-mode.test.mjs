@@ -1,13 +1,11 @@
 
-import { test, after, afterEach } from "node:test"
+import { test, afterEach } from "node:test"
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-invite-mode-"))
-process.env.HOME = home
-process.env.USERPROFILE = home
+const home = useTempHome("pw-invite-mode-")
 
 const { PhanthyCodeAuthPlugin } = await import("../index.mjs")
 const { BASE, PROVIDER } = await import("../src/context.mjs")
@@ -15,8 +13,7 @@ const { TOKEN_PATH } = await import("../src/oauth.mjs")
 const { PROFILE_PATH } = await import("../src/phanthy-api.mjs")
 const { createInviteStore } = await import("../src/invite.mjs")
 const { createInviteSourceStore } = await import("../src/invite-source.mjs")
-
-after(() => rmSync(home, { recursive: true, force: true }))
+const { PRODUCT_EVENTS_PATH } = await import("../src/product-events.mjs")
 
 const OPTION_KEY = "invite_mode"
 
@@ -725,9 +722,16 @@ test("整个登录流程没有任何 referrals 写端点（bind / code / me / re
   }
   assert.deepEqual(
     fetchImpl.calls.map((c) => `${c.method} ${new URL(c.url).pathname}`),
-    [`GET /r/INVITE-CODE-NOWRITE`, `POST ${TOKEN_PATH}`, `GET ${PROFILE_PATH}`],
-    "整个流程只允许这三类请求：分享页 GET（匿名）、换票 POST、profile GET",
+    [
+      `GET /r/INVITE-CODE-NOWRITE`,
+      `POST ${TOKEN_PATH}`,
+      `GET ${PROFILE_PATH}`,
+      `POST ${PRODUCT_EVENTS_PATH}`,
+    ],
+    "整个流程只允许这四类请求：分享页 GET（匿名）、换票 POST、profile GET、login_succeeded 埋点",
   )
+  const eventCall = fetchImpl.calls.find((c) => new URL(c.url).pathname === PRODUCT_EVENTS_PATH)
+  assert.equal(JSON.parse(String(eventCall.init.body)).events[0].event, "login_succeeded")
   const shareCall = fetchImpl.shareCalls()[0]
   assert.equal(shareCall.init.headers.authorization, undefined)
   assert.equal(Object.keys(shareCall.init.headers).some((k) => /^x-desktop-/i.test(k)), false)
@@ -735,21 +739,35 @@ test("整个登录流程没有任何 referrals 写端点（bind / code / me / re
 })
 
 
-test("callback 换票失败：隔离浏览器与 loopback 仍必须关掉", async () => {
+test("callback 换票失败：保留 loopback 与 state 供重贴，成功后关掉隔离浏览器与 loopback", async () => {
   resetStore()
+  let tokenCalls = 0
   const fetchImpl = makeFetch({
     share: () => ({ status: 200, body: shareHtml("rs1.callback-fail") }),
-    token: () => new Response("boom", { status: 500 }),
+    token: () => {
+      tokenCalls += 1
+      return tokenCalls === 1
+        ? new Response("boom", { status: 500 })
+        : json({ access_token: "access-retry", refresh_token: "refresh-retry", expires_in: 1800 })
+    },
   })
   const { method, login } = await makePlugin({ option: onOption(), fetchImpl })
 
   await method.ask({ invite: "INVITE-CODE-FAIL" })
   const baseline = loopbackServers()
   const flow = await authorize(method, { invite: "INVITE-CODE-FAIL" })
-  const result = await finish(flow, "oauth-code-fail")
+  const failed = await finish(flow, "oauth-code-fail")
 
-  assert.equal(result.type, "failed", "换票失败必须如实失败")
-  assert.equal(login.launches[0].closed, 1, "失败路径同样要关浏览器")
+  assert.equal(failed.type, "failed", "换票失败必须如实失败")
+  assert.equal(tokenCalls, 1)
+  assert.equal(login.launches[0].closed, 0, "官方 @100064329：换票失败保留浏览器与 state，允许重贴 code#state")
   await settle()
-  assert.equal(loopbackServers().length, baseline.length, "失败路径同样要关 loopback")
+  assert.equal(loopbackServers().length, baseline.length + 1, "失败路径保留 loopback 以便 10 分钟内重贴")
+
+  const retried = await finish(flow, "oauth-code-retry")
+  assert.equal(retried.type, "success", `重贴应成功：${retried.error ?? ""}`)
+  assert.equal(tokenCalls, 2)
+  assert.equal(login.launches[0].closed, 1, "重贴成功后关掉本次隔离浏览器")
+  await settle()
+  assert.equal(loopbackServers().length, baseline.length, "成功后 loopback 必须关闭")
 })

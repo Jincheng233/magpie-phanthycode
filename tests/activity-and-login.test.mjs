@@ -1,24 +1,18 @@
-import test, { after } from "node:test"
+import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-suite-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
-delete process.env.PHANTHY_ALLOW_DEVICE_REGISTER
+const home = useTempHome("pw-suite-", { unset: ["PHANTHY_ALLOW_DEVICE_REGISTER"] })
 
 const { PhanthyCodeAuthPlugin } = await import("../index.mjs")
-const { saveInstallation } = await import("../src/device-key.mjs")
-const { generateEd25519KeyPair } = await import("../src/proof.mjs")
+const { readInstallation, saveInstallation } = await import("../src/device-key.mjs")
+const { generateEd25519KeyPair, importPublicKey, v1Canonical, verifyCanonical } = await import("../src/proof.mjs")
 const { installationIdFromPublicKey } = await import("../src/installation-id.mjs")
 const { fakeInferenceToken } = await import("./helpers/inference-token.mjs")
+const { INSTANT_SLEEP, scriptedFetch, signalAware, withFakeTimers } = await import("./helpers/scripted-fetch.mjs")
 const { USAGE_SUMMARY_PATH, WALLET_PATH, PROFILE_PATH } = await import("../src/phanthy-api.mjs")
 const { TOKEN_PATH } = await import("../src/oauth.mjs")
-const { REWARDS_PATH, DAILY_CLAIM_PATH } = await import("../src/activity.mjs")
-
-after(() => rmSync(home, { recursive: true, force: true }))
+const { REWARDS_PATH, DAILY_CLAIM_PATH, dailyEligibilityOf, readRewards } = await import("../src/activity.mjs")
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
@@ -30,8 +24,9 @@ function server(routes) {
     const path = new URL(String(url)).pathname
     calls.push({ path, init })
     const handler = routes[path]
-    if (!handler) return json({}, 404)
-    return handler(init)
+    // 所有夹具都监听 init.signal：取消/超时路径用真实中止，而不是手工伪造错误。
+    if (!handler) return signalAware(json({}, 404))(url, init)
+    return signalAware(handler(init))(url, init)
   }
   return { calls, fetchImpl, hits: (path) => calls.filter((c) => c.path === path).length }
 }
@@ -116,18 +111,41 @@ test("活动行：后台没数据时不占位（未知不冒充「未签到」�
   assert.equal(usage.windows.length, 1)
 })
 
-test("活动行：读活动失败不影响额度主结果", async () => {
+test("活动行：读活动失败不影响额度主结果", async (t) => {
   const account = "acct-activity-fail"
   readyInstallation(account)
   const { fetchImpl } = server(usageRoutes({ [REWARDS_PATH]: () => json({ error: { code: "x" } }, 503) }))
   const plugin = await PhanthyCodeAuthPlugin({}, { fetch: fetchImpl })
 
-  const usage = await plugin.auth.usage(async () => ({ type: "oauth", access: "access-fail", uid: account }), {
-    id: "phanthycode",
-  })
+  // 503 退避走插件内部 request() 的 5s sleep：用假时钟推进，不真实等待、不改变重试次数。
+  const usage = await withFakeTimers(t, () =>
+    plugin.auth.usage(async () => ({ type: "oauth", access: "access-fail", uid: account }), {
+      id: "phanthycode",
+    }),
+  )
   assert.equal(usage.error, undefined)
   assert.ok(usage.windows.find((w) => w.name === "积分余额"))
   assert.equal(usage.windows.some((w) => w.name === "今日活动"), false)
+})
+
+test("活动桥 request：真实 AbortSignal 取消立即中止 fetch，且不重试", async () => {
+  const { request } = await import("../src/phanthy-api.mjs")
+  const controller = new AbortController()
+  const fixture = scriptedFetch([() => new Promise(() => {})])
+  const pending = request({
+    path: REWARDS_PATH,
+    method: "GET",
+    auth: { access: "access-abort" },
+    fetchImpl: fixture.impl,
+    signal: controller.signal,
+    sleep: INSTANT_SLEEP,
+  })
+  assert.equal(fixture.calls.length, 1)
+  controller.abort()
+  await assert.rejects(pending, (error) => error.name === "AbortError")
+  assert.equal(fixture.calls.length, 1, "取消不触发重试")
+  assert.equal(fixture.aborted, 1)
+  assert.equal(fixture.calls[0].signal.aborted, true)
 })
 
 test("粘贴令牌：整段 .credentials.json → 换票 → oauth 登录态（含 refresh，宿主可自动续期）", async () => {
@@ -239,4 +257,78 @@ test("签到：领到就去重（同一天第二次报 done，且不再发一次
   assert.equal(second.outcome, "done")
   assert.match(second.message, /今日已签到/)
   assert.equal(hits(DAILY_CLAIM_PATH), 1, "已经领到就不该再 POST 一次")
+})
+
+test("GET /api/oauth/rewards：不带 idempotency-key，canonical 第 7 段为空串（报告 6.1-7）", async () => {
+  const account = "acct-rewards-canonical"
+  readyInstallation(account)
+  const { calls, fetchImpl } = server({ [REWARDS_PATH]: () => json(REWARDS) })
+  const plugin = await PhanthyCodeAuthPlugin({}, { fetch: fetchImpl })
+
+  const result = await plugin.auth.checkin(async () => ({ type: "oauth", access: "access-rewards", uid: account }), {
+    id: "phanthycode",
+  })
+  assert.equal(result.outcome, "done", "今日已有 daily_login 账单，不 POST claim")
+
+  const get = calls.find((c) => c.path === REWARDS_PATH && String(c.init.method ?? "GET").toUpperCase() === "GET")
+  assert.ok(get, "签到前必须读取 rewards 状态")
+  const headers = get.init.headers
+  assert.equal("idempotency-key" in headers, false, "GET /rewards 不许带幂等头")
+  assert.equal(headers["x-desktop-installation-id"], readInstallation(account).installationId)
+  const canonical = v1Canonical({
+    method: "GET",
+    upstreamPath: REWARDS_PATH,
+    timestamp: headers["x-desktop-timestamp"],
+    nonce: headers["x-desktop-nonce"],
+    body: "",
+    idempotencyKey: "",
+  })
+  assert.equal(
+    verifyCanonical(importPublicKey(readInstallation(account).publicKey), canonical, headers["x-desktop-signature"]),
+    true,
+    "签名必须按空幂等键（canonical 第 7 段为空串）验过",
+  )
+})
+
+test("dailyEligibilityOf：按 reward_status / feature_flags / daily.status / server_date 把门", () => {
+  const base = { wallet: { availablePoints: 10 }, daily: { status: "eligible_today", server_date: "2026-12-07" } }
+  const eligible = dailyEligibilityOf(readRewards(base), { now: () => Date.parse("2026-12-07T02:00:00Z") })
+  assert.deepEqual(eligible, { eligible: true, reason: "", serverDate: "2026-12-07" })
+
+  const cases = [
+    [{ ...base, reward_status: "rejected" }, "reward_rejected"],
+    [{ ...base, feature_flags: { daily_enabled: false } }, "daily_disabled"],
+    [{ ...base, daily: { status: "risk_review", server_date: "2026-12-07" } }, "risk_review"],
+    [{ ...base, daily: { status: "claimed", server_date: "2026-12-07" } }, "claimed"],
+    [{ ...base, daily: { status: "ineligible", server_date: "2026-12-07" } }, "ineligible"],
+    [{ ...base, daily: { status: "eligible_today", server_date: "2026-12-07" }, bills: REWARDS.bills }, "already_claimed"],
+  ]
+  for (const [body, reason] of cases) {
+    const verdict = dailyEligibilityOf(readRewards(body), { now: () => Date.parse("2026-12-07T02:00:00Z") })
+    assert.equal(verdict.eligible, false, `${reason} 必须挡住 claim`)
+    assert.equal(verdict.reason, reason)
+    assert.equal(verdict.serverDate, "2026-12-07")
+  }
+})
+
+test("签到：资格门挡住时零 POST claim，并给出可读原因（报告 6.2）", async () => {
+  const account = "acct-checkin-gate"
+  readyInstallation(account)
+  const { fetchImpl, hits } = server({
+    [REWARDS_PATH]: () =>
+      json({
+        wallet: { availablePoints: 10 },
+        reward_status: "rejected",
+        feature_flags: { daily_enabled: true },
+        daily: { status: "eligible_today", server_date: "2026-12-07" },
+      }),
+  })
+  const plugin = await PhanthyCodeAuthPlugin({}, { fetch: fetchImpl })
+
+  const result = await plugin.auth.checkin(async () => ({ type: "oauth", access: "access-gate", uid: account }), {
+    id: "phanthycode",
+  })
+  assert.equal(result.outcome, "failed")
+  assert.match(result.message, /reward_rejected/)
+  assert.equal(hits(DAILY_CLAIM_PATH), 0, "明确不可领取时不发 POST claim")
 })

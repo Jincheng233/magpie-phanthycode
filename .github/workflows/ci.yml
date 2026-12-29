@@ -40,6 +40,13 @@ jobs:
       - name: 脱敏扫描
         # 脚本早就有，缺的只是这一行 —— 没有它，泄密不会让 PR 变红。
         run: node scripts/privacy-scan.mjs
+      - name: 官方常量差分
+        # 四项官方常量基线，漂移即阻断；只做静态扫描，不联网、不依赖本机快照。
+        run: |
+          set -euo pipefail
+          if [ -f scripts/contract-diff.mjs ]; then
+            node scripts/contract-diff.mjs --constants-only
+          fi
       - name: 打包面预演
         run: npm pack --dry-run
 

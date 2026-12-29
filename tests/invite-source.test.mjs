@@ -1,12 +1,10 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const sandbox = mkdtempSync(join(tmpdir(), "scaffold-invite-source-"))
-process.env.HOME = sandbox
-process.env.USERPROFILE = sandbox
+const sandbox = useTempHome("scaffold-invite-source-")
 
 const { createInviteSourceStore, parseInviteShareCode, preferredHome } = await import("../src/invite-source.mjs")
 const { createInviteStore } = await import("../src/invite.mjs")

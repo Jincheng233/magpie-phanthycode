@@ -1,13 +1,21 @@
 #!/usr/bin/env node
 
-import { readFileSync, existsSync, readdirSync, statSync } from "node:fs"
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from "node:fs"
 import { join, resolve } from "node:path"
-import { execFileSync } from "node:child_process"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
+import { tmpdir } from "node:os"
+
+const execFileAsync = promisify(execFile)
 
 const positional = process.argv.slice(2).filter((a) => !a.startsWith("--"))
 const ROOT = resolve(positional[0] ?? ".")
 const OFFLINE = process.argv.includes("--offline")
 const AS_JSON = process.argv.includes("--json")
+const NO_CACHE = process.argv.includes("--no-cache")
+const CACHE_FILE = join(tmpdir(), "magpie-check-actions-cache.json")
+const CACHE_TTL_MS = 10 * 60 * 1000
+const CONCURRENCY = 6
 
 const COLORS = {
   dim: (s) => `\x1b[2m${s}\x1b[0m`,
@@ -70,21 +78,45 @@ for (const r of refs) {
   else list.push({ ref: r.ref, where: [r.where] })
 }
 
-function latestTag(repo) {
+function readCache() {
+  if (NO_CACHE || OFFLINE) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(CACHE_FILE, "utf8"))
+    return parsed && typeof parsed === "object" && parsed.entries ? parsed.entries : {}
+  } catch { return {} }
+}
+
+function writeCache(entries) {
+  if (NO_CACHE || OFFLINE) return
+  try {
+    writeFileSync(CACHE_FILE, JSON.stringify({ at: Date.now(), entries }), "utf8")
+  } catch {}
+}
+
+async function curlJson(url, headers) {
+  const { stdout } = await execFileAsync("curl", ["-sS", "--max-time", "20", ...headers, url], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 })
+  return JSON.parse(stdout)
+}
+
+async function latestTag(repo, cache) {
+  const hit = cache[repo]
+  if (hit && typeof hit.tag === "string" && Date.now() - (hit.at ?? 0) < CACHE_TTL_MS) return hit.tag
   const headers = ["-H", "Accept: application/vnd.github+json", "-H", "User-Agent: check-actions"]
   const tok = process.env.GITHUB_TOKEN || process.env.GH_TOKEN
   if (tok) headers.push("-H", `Authorization: Bearer ${tok}`)
 
-  const curlJson = (u) => JSON.parse(execFileSync("curl", ["-sS", "--max-time", "20", ...headers, u], { encoding: "utf8" }))
   const isSemverTag = (n) => /^v\d+(\.\d+)*$/.test(n)
 
   try {
-    const latestRelease = curlJson(`https://api.github.com/repos/${repo}/releases/latest`)
-    if (latestRelease.tag_name && isSemverTag(latestRelease.tag_name)) return latestRelease.tag_name
+    const latestRelease = await curlJson(`https://api.github.com/repos/${repo}/releases/latest`, headers)
+    if (latestRelease.tag_name && isSemverTag(latestRelease.tag_name)) {
+      cache[repo] = { tag: latestRelease.tag_name, at: Date.now() }
+      return latestRelease.tag_name
+    }
   } catch {}
 
   try {
-    const arr = curlJson(`https://api.github.com/repos/${repo}/tags?per_page=100`)
+    const arr = await curlJson(`https://api.github.com/repos/${repo}/tags?per_page=100`, headers)
     if (Array.isArray(arr) && arr.length) {
       const sem = arr.map((t) => t.name).filter(isSemverTag)
       sem.sort((a, b) => {
@@ -95,11 +127,27 @@ function latestTag(repo) {
         }
         return 0
       })
-      if (sem[0]) return sem[0]
+      if (sem[0]) {
+        cache[repo] = { tag: sem[0], at: Date.now() }
+        return sem[0]
+      }
     }
   } catch {}
 
   return null
+}
+
+async function mapLimit(items, limit, worker) {
+  const out = new Array(items.length)
+  let next = 0
+  const run = async () => {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await worker(items[i], i)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run))
+  return out
 }
 
 const parseVer = (s) => {
@@ -107,9 +155,19 @@ const parseVer = (s) => {
   return m ? [Number(m[1]), m[2] === undefined ? null : Number(m[2]), m[3] === undefined ? null : Number(m[3])] : null
 }
 
+const cache = readCache()
+const repoEntries = [...byRepo.entries()].sort()
+const latestByRepo = new Map()
+if (!OFFLINE) {
+  // 并发查最新版 + 磁盘缓存（10 分钟 TTL），保持按 repo 排序的稳定输出
+  const latests = await mapLimit(repoEntries.map(([repo]) => repo), CONCURRENCY, (repo) => latestTag(repo, cache))
+  repoEntries.forEach(([repo], i) => latestByRepo.set(repo, latests[i]))
+  writeCache(cache)
+}
+
 const rows = []
-for (const [repo, list] of [...byRepo.entries()].sort()) {
-  const latest = OFFLINE ? null : latestTag(repo)
+for (const [repo, list] of repoEntries) {
+  const latest = OFFLINE ? null : (latestByRepo.get(repo) ?? null)
   for (const { ref, where } of list) {
     const cur = parseVer(ref)
     let status

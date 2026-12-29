@@ -1,12 +1,10 @@
-import test, { after, beforeEach } from "node:test"
+import test, { beforeEach } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { rmSync } from "node:fs"
 import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-prod-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
+const home = useTempHome("pw-prod-")
 
 const {
   REGISTRATION_COOLDOWN_MS,
@@ -22,8 +20,6 @@ const { ACTIVITY_SUMMARY_PATH } = await import("../src/phanthy-api.mjs")
 import { fakeInferenceToken } from "./helpers/inference-token.mjs"
 const { REGISTER_PATH } = await import("../src/registration.mjs")
 const { installationIdFromPublicKey } = await import("../src/installation-id.mjs")
-
-after(() => rmSync(home, { recursive: true, force: true }))
 
 const SCOPE = "8f14e45f-ceea-467a-9c1f-2b3d4e5f6a7b"
 const AUTH = { type: "oauth", access: "access-test" }

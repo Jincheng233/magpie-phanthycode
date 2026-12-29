@@ -1,6 +1,10 @@
+import { MAX_BODY_PREFIX_BYTES, readPrefix } from "./body-read.mjs"
+import { clockSkewMsOf } from "./clock-skew.mjs"
 import { CODE_VALUES, CODES, baseHeaders, isLoginBroken, retryAfter } from "./http.mjs"
 import { trustedUrlOf } from "./origin.mjs"
 import { isAccountDisabled } from "./status.mjs"
+
+export { clockSkewMsOf }
 
 export class ApiError extends Error {
   constructor(message, { status = 0, code = "", url = "", body } = {}) {
@@ -13,26 +17,54 @@ export class ApiError extends Error {
   }
 }
 
-export const TIMEOUT = { short: 10_000, long: 120_000, stream: 300_000 }
+export const TIMEOUT = {
+  short: 10_000,
+  activity: 12_000,
+  telemetry: 8_000,
+  long: 120_000,
+  stream: 300_000,
+}
 
 /**
  * 可重试的状态：限流与上游暂不可用。
  * **只对幂等方法重试**——`/v1/messages` 这类计费生成绝不自动重试（可能已经扣费）。
  */
-const RETRYABLE_STATUS = new Set([429, 503])
+export const RETRYABLE_STATUS = new Set([429, 503])
 
 /** 单次等待超过这个预算就不重试了，直接把 429/503 交给宿主自己去冷却 */
-const RETRY_BUDGET_MS = 8_000
+export const RETRY_BUDGET_MS = 8_000
 
-export function headersFor(auth = {}, extra = {}) {
-  const headers = baseHeaders({ "content-type": "application/json" })
+/**
+ * 端点级头集拆分（禁止给所有端点套推理/数据面全家桶）：
+ *   family="data"    官方数据面 5 头（baseHeaders + content-type）
+ *   family="catalog" 官方模型目录 2 头（authorization + accept: application/json）
+ *   family="signed"  官方签名活动桥：只发显式 extra + Bearer，
+ *                    绝不注入 user-agent / x-app / x-phanthy-client-source
+ */
+export function headersFor(auth = {}, extra = {}, { family = "data" } = {}) {
+  const kind = String(family ?? "data").toLowerCase()
+  if (kind !== "data" && kind !== "catalog" && kind !== "signed") {
+    throw new TypeError(`headersFor: 未知头集 family=${String(family)}`)
+  }
+  const headers = kind === "data"
+    ? baseHeaders({ "content-type": "application/json" })
+    : kind === "catalog" ? { accept: "application/json" } : {}
   const token = auth?.access || auth?.token || auth?.key
-  if (token) headers.authorization = `Bearer ${token}`
-  return Object.assign(headers, extra)
+  const merged = Object.assign(headers, extra)
+  // 绝不允许发出 `Authorization: Bearer ` 空值：那等于自报凭据损坏。
+  if (Object.prototype.hasOwnProperty.call(merged, "authorization")) {
+    const value = String(merged.authorization ?? "").trim()
+    if (!value || /^Bearer\s*$/i.test(value)) delete merged.authorization
+    else if (token) merged.authorization = `Bearer ${String(token).trim()}`
+  } else if (token) {
+    merged.authorization = `Bearer ${String(token).trim()}`
+  }
+  return merged
 }
 
 export async function read(res, url = "") {
-  const text = await res.text()
+  // 有界读取：错误路径与成功信封都有 64KiB 确定上界，避免上游巨响应拖垮进程。
+  const text = await readPrefix(res, MAX_BODY_PREFIX_BYTES)
   if (res.status >= 300 && res.status < 400) {
     const message = `上游返回 HTTP ${res.status} 重定向，已拒绝自动跟随`
     const body = { error: { code: CODES.upstreamUnavailable, message } }
@@ -42,7 +74,12 @@ export async function read(res, url = "") {
   try {
     body = text ? JSON.parse(text) : {}
   } catch {
-    throw new ApiError(`返回的不是 JSON：${text.slice(0, 200)}`, { status: res.status, url })
+    // 绝不回显上游原文：HTML / 登录页 / 错误页可能夹带凭据或内部信息。
+    throw new ApiError(`返回的不是 JSON（HTTP ${res.status}）`, {
+      status: res.status,
+      code: errorCodeFor(res.status, {}),
+      url,
+    })
   }
   if (!res.ok) {
     const rawCode = body?.error?.code ?? body?.code
@@ -65,12 +102,16 @@ export async function read(res, url = "") {
  * 从错误上还原 Retry-After 并算出等待毫秒数。
  * 复用 http.mjs 的 retryAfter（已单测覆盖秒数 / HTTP-date / 1–60 秒钳制 / 5s→20s→20s 缺省退避）。
  */
-export function retryDelayOf(error, attempt = 0) {
+export function retryDelayOf(error, attempt = 0, { now = Date.now } = {}) {
   const raw = error?.retryAfterRaw
   const response = raw == null
     ? null
     : { headers: { get: (key) => (String(key).toLowerCase() === "retry-after" ? raw : null) } }
-  return retryAfter(response, attempt)
+  return retryAfter(response, attempt, { now })
+}
+
+export function isAbortError(error, signal) {
+  return signal?.aborted === true || error?.name === "AbortError" || error?.name === "TimeoutError"
 }
 
 function sleep(ms) {
@@ -116,7 +157,17 @@ export function errorCodeFor(status, body) {
 export async function get(
   path,
   auth,
-  { timeout = TIMEOUT.short, method = "GET", body, headers, fetchImpl = globalThis.fetch, signal, retries } = {},
+  {
+    timeout = TIMEOUT.short,
+    method = "GET",
+    body,
+    headers,
+    fetchImpl = globalThis.fetch,
+    signal,
+    retries,
+    sleep: sleepImpl = sleep,
+    now: nowImpl = Date.now,
+  } = {},
 ) {
   const url = trustedUrlOf(path).href
   const verb = String(method).toUpperCase()
@@ -138,14 +189,13 @@ export async function get(
     try {
       return await send()
     } catch (error) {
-      const aborted = signal?.aborted === true || error?.name === "AbortError" || error?.name === "TimeoutError"
-      if (aborted || attempt >= maxRetries) throw error
+      if (isAbortError(error, signal) || attempt >= maxRetries) throw error
       const status = Number(error?.vendorStatus ?? error?.status ?? 0)
       if (!RETRYABLE_STATUS.has(status)) throw error
-      const wait = retryDelayOf(error, attempt)
+      const wait = retryDelayOf(error, attempt, { now: nowImpl })
       // 上游要求等太久就别耗着了：直接把 429/503 交给宿主，由它的冷却机制处理
       if (wait > RETRY_BUDGET_MS) throw error
-      await sleep(wait)
+      await sleepImpl(wait)
     }
   }
 }

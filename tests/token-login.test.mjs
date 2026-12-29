@@ -8,7 +8,7 @@ import {
   resolvePastedCredential,
   TokenInputError,
 } from "../src/token-login.mjs"
-import { TOKEN_PATH } from "../src/oauth.mjs"
+import { CLIENT_ID, SCOPES, TOKEN_PATH } from "../src/oauth.mjs"
 
 const ACCESS = "at_0123456789abcdefghijklmnop"
 const REFRESH = "rt_0123456789abcdefghijklmnop"
@@ -92,8 +92,15 @@ test("有 refresh 时先换票：换回来的新 refresh 一起交出去（宿�
   assert.equal(resolved.reusedRefresh, true)
   assert.equal(calls.length, 1)
   assert.ok(new URL(calls[0].url).pathname === TOKEN_PATH)
-  assert.match(String(calls[0].init.body), /grant_type=refresh_token/)
-  assert.match(String(calls[0].init.body), new RegExp(`refresh_token=${REFRESH}`))
+  // 官方 2.56.3 的 refresh_token 续期是 application/json（报告 2.3 / 6.1 #2）
+  assert.equal(calls[0].init.headers["content-type"], "application/json")
+  assert.equal(calls[0].init.headers.accept, "application/json")
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), {
+    grant_type: "refresh_token",
+    refresh_token: REFRESH,
+    client_id: CLIENT_ID,
+    scope: SCOPES.join(" "),
+  })
 })
 
 test("refresh 被服务端拒绝且没有 access：失败说明指向「重新复制最新凭据」", async () => {

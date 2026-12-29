@@ -152,6 +152,7 @@ export function buildRegistrationRequest({
   now = Date.now,
   nonce,
   autoSign = true,
+  clockSkewMs = 0,
 } = {}) {
   if (!record?.installationId || !record?.publicKey) {
     throw new TypeError("buildRegistrationRequest: record 缺少 installationId 或 publicKey")
@@ -181,7 +182,7 @@ export function buildRegistrationRequest({
   }
   assertSessionKeyShape(record, sessionKeyPublicKey)
 
-  const timestamp = timestampNow(now)
+  const timestamp = timestampNow(now, clockSkewMs)
   const nonceValue = nonce ?? randomNonce(DESKTOP_NONCE_BYTES)
 
   const canonical = deviceCanonical({

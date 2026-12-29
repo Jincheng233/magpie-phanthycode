@@ -4,12 +4,15 @@ import { readFileSync, existsSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { spawnSync } from "node:child_process"
 
-const ROOT = resolve(process.argv[2] ?? ".")
+const argv = process.argv.slice(2)
+const OFFLINE = argv.includes("--offline")
+const REMOTE = argv.includes("--remote")
+const ROOT = resolve(argv.find((a) => !a.startsWith("--")) ?? ".")
 const results = []
 const ok = (cond, name, note, fix) => results.push({ level: cond ? "pass" : "fail", name, note, fix })
 const warn = (cond, name, note, fix) => results.push({ level: cond ? "pass" : "warn", name, note, fix })
 
-function git(args, { timeout = 30000 } = {}) {
+function git(args, { timeout = 10000 } = {}) {
   const r = spawnSync("git", args, { cwd: ROOT, encoding: "utf8", timeout })
   if (r.status !== 0) return null
   return (r.stdout ?? "").trim()
@@ -25,6 +28,11 @@ try {
 const version = String(pkg.version ?? "")
 
 const isGit = git(["rev-parse", "--is-inside-work-tree"]) === "true"
+// 模式：--offline 只查本地 tag；--remote 强制 ls-remote；默认按是否存在 origin 决定。
+// 无 origin 或离线模式完全不发起网络调用，避免无谓的 3s+ 等待。
+const hasOrigin = isGit && git(["remote", "get-url", "origin"], { timeout: 3000 }) !== null
+const useRemote = !OFFLINE && (REMOTE || hasOrigin)
+const mode = OFFLINE ? "离线（仅本地 tag）" : useRemote ? "远程（origin）" : "本地（无 origin）"
 if (!warn(isGit, "是 git 仓库", "维护依赖版本历史；没有 git 就只能靠文件名记版本", "git init 并把当前状态作为首个 commit")) {
   report()
 }
@@ -46,7 +54,9 @@ ok(localTags.includes(currentTag),
 
 const CODE = /\.(mjs|js|cjs|ts|tsx|json)$/
 const changedSince = (() => {
-  const committed = (git(["diff", "--name-only", `${lastTag}..HEAD`]) ?? "").split("\n").filter(Boolean)
+  const committed = lastTag
+    ? (git(["diff", "--name-only", `${lastTag}..HEAD`]) ?? "").split("\n").filter(Boolean)
+    : []
   const dirty = (git(["status", "--porcelain"]) ?? "")
     .split("\n")
     .map((l) => l.slice(3).trim())
@@ -66,7 +76,9 @@ if (changedSince.length > 0) {
 }
 
 const changelog = existsSync(join(ROOT, "CHANGELOG.md")) ? readFileSync(join(ROOT, "CHANGELOG.md"), "utf8") : ""
-ok(changelog.includes(version),
+const escapedVersion = String(version).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+// 与 check.mjs 的 changelogVersionPattern 保持同一严格标题正则：正文里出现版本号不算章节
+ok(new RegExp(`^[ \\t]{0,3}#{1,6}[ \\t]+${escapedVersion}(?![0-9A-Za-z.+-])`, "m").test(changelog),
    `CHANGELOG 有 ${version} 这一节`,
    "没有更新日志 ⇒ 用户不知道升上去改了什么，出问题也没法回滚到「哪个版本是好的」",
    `在 CHANGELOG.md 顶部加「## ${version} — <日期>」一节`)
@@ -75,17 +87,24 @@ function parseSemver(s) {
   const m = String(s).match(/^v?(\d+)\.(\d+)\.(\d+)$/)
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
 }
-const verKey = (s) => parseSemver(s)?.[0] * 1e6 + parseSemver(s)?.[1] * 1e3 + parseSemver(s)?.[2]
+const verKey = (s) => {
+  const p = parseSemver(s)
+  return p ? p[0] * 1e6 + p[1] * 1e3 + p[2] : 0
+}
 
 function allTags() {
-  const remote = git(["ls-remote", "--tags", "origin"], { timeout: 30000 })
-  if (remote) {
-    const set = new Set()
-    for (const line of remote.split("\n")) {
-      const m = line.match(/refs\/tags\/(v\d+\.\d+\.\d+)(\^\{\})?$/)
-      if (m) set.add(m[1])
+  if (useRemote) {
+    // 短超时：网络不可达时快速回落到本地 tag，不拖慢门禁
+    const remote = git(["ls-remote", "--tags", "origin"], { timeout: 4000 })
+    if (remote) {
+      const set = new Set()
+      for (const line of remote.split("\n")) {
+        const m = line.match(/refs\/tags\/(v\d+\.\d+\.\d+)(\^\{\})?$/)
+        if (m) set.add(m[1])
+      }
+      if (set.size > 0) return { tags: [...set], source: "远程 origin" }
     }
-    if (set.size > 0) return { tags: [...set], source: "远程 origin" }
+    return { tags: localTags, source: isShallow ? "本地（远端不可用 / 浅克隆，可能不全）" : "本地（远端不可用）" }
   }
   return { tags: localTags, source: isShallow ? "本地（浅克隆，可能不全）" : "本地" }
 }
@@ -107,21 +126,21 @@ if (changelog) {
   const noSection = [...tagSet].filter((v) => !clSet.has(v)).sort((a, b) => verKey(b) - verKey(a))
 
   const nowMissing = noTag.includes(version)
-  warn(!nowMissing,
-       `当前版本 ${version} 在 CHANGELOG 与 tag 之间对得上`,
-       `CHANGELOG 写了 ${version} 但 tag 列表里没有 —— 用户看 Release 是空的`,
-       `git tag v${version} && git push origin v${version}`)
+  ok(!nowMissing,
+     `当前版本 ${version} 在 CHANGELOG 与 tag 之间对得上【阻断】`,
+     `CHANGELOG 写了 ${version} 但 tag 列表里没有 —— 用户看 Release 是空的`,
+     `git tag v${version} && git push origin v${version}`)
 
   const historicNoTag = noTag.filter((v) => v !== version)
   warn(historicNoTag.length === 0,
-       `历史版本都打过 tag（共 ${all.length} 个 tag / ${clSet.size} 节 CHANGELOG）`,
+       `历史版本都打过 tag（共 ${all.length} 个 tag / ${clSet.size} 节 CHANGELOG）【提示，非阻断】`,
        `${historicNoTag.length} 个版本有 CHANGELOG 节但没有 tag：${historicNoTag.join(" / ")}\n` +
-       `  （tag 来源：${source}${isShallow && source.includes("本地") ? " —— 浅克隆看不到全部 tag，先 git fetch --unshallow 再判断" : ""}）\n` +
+       `  （tag 来源：${source}，检查模式：${mode}${isShallow && source.includes("本地") ? " —— 浅克隆看不到全部 tag，先 git fetch --unshallow 再判断" : ""}）\n` +
        `  用户拿不到这些版本，也说不清自己在哪版上出的问题`,
        "补历史 tag：git tag v<版本> <commit> && git push origin --tags（补 tag 不改代码、不需要重发）")
 
   warn(noSection.length === 0,
-       "每个 tag 都有 CHANGELOG 节",
+       "每个 tag 都有 CHANGELOG 节【提示，非阻断】",
        `${noSection.length} 个 tag 在 CHANGELOG 里找不到对应章节：${noSection.join(" / ")}\n` +
        `  release.yml 用 awk 从 CHANGELOG 抽 Release 正文，抽不到会直接 exit 1`,
        "补章节，或对补发的 tag 标注说明")
@@ -132,16 +151,18 @@ report()
 function report() {
   const fails = results.filter((r) => r.level === "fail")
   const warns = results.filter((r) => r.level === "warn")
-  const mark = { pass: "\x1b[32m✓\x1b[0m", fail: "\x1b[31m✗\x1b[0m", warn: "\x1b[33m!\x1b[0m" }
-  console.log(`\n维护检查 · ${ROOT}\n`)
+  const mark = process.stdout.isTTY
+    ? { pass: "\x1b[32m✓\x1b[0m", fail: "\x1b[31m✗\x1b[0m", warn: "\x1b[33m!\x1b[0m" }
+    : { pass: "✓", fail: "✗", warn: "!" }
+  console.log(`\n维护检查 · ${ROOT} · ${mode}\n`)
   for (const r of results) {
     console.log(`  ${mark[r.level]} ${r.name}`)
     if (r.level !== "pass" && r.note) console.log(`      ${r.note}`)
     if (r.level !== "pass" && r.fix && r.fix.length > 0) console.log(`      → ${r.fix}`)
   }
-  console.log(`\n  通过 ${results.filter((r) => r.level === "pass").length} · 警告 ${warns.length} · 失败 ${fails.length}\n`)
+  console.log(`\n  通过 ${results.filter((r) => r.level === "pass").length} · 提示 ${warns.length} · 阻断 ${fails.length}\n`)
   if (fails.length) {
-    console.log("  这些问题的后果是同一个：**用户永远拿不到新版**。而本地一切看起来都对。\n")
+    console.log("  阻断项意味着：**用户永远拿不到新版**。而本地一切看起来都对。\n")
   }
   process.exit(fails.length ? 1 : 0)
 }

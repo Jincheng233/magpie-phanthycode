@@ -1,8 +1,6 @@
-import test, { after } from "node:test"
+import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
 import { ApiError, errorCodeFor, isQuotaRefusal } from "../src/api.mjs"
 import { CatalogShapeError } from "../src/catalog.mjs"
@@ -12,10 +10,7 @@ import { OFFICIAL_APP_VERSION, OFFICIAL_UA } from "../src/http.mjs"
 import { sign as signBytes } from "node:crypto"
 import { generateEd25519KeyPair, importPublicKey, v1Canonical, verifyCanonical } from "../src/proof.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-phanthy-api-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
-after(() => rmSync(home, { recursive: true, force: true }))
+const home = useTempHome("pw-phanthy-api-")
 
 const AUTH = { type: "oauth", access: "access-test" }
 
@@ -43,10 +38,12 @@ test("GET：Bearer + 官方客户端 UA + 超时；不把 magpie 的 UA 透传�
   assert.equal(calls[0].init.method, "GET")
   assert.equal(calls[0].init.headers.authorization, "Bearer access-test")
   assert.equal(calls[0].init.headers["user-agent"], OFFICIAL_UA)
+  assert.equal(calls[0].init.headers["user-agent"], `phanthy-code-cli/${OFFICIAL_APP_VERSION}`)
   assert.equal(calls[0].init.headers["x-phanthy-client-source"], "desktop")
   assert.equal(calls[0].init.headers["x-app"], "cli")
-  assert.equal(calls[0].init.headers["x-phanthy-client-version"], OFFICIAL_APP_VERSION)
-  assert.ok(calls[0].init.headers["x-phanthy-cli-device"])
+  assert.equal(calls[0].init.headers.accept, "application/json")
+  assert.equal(calls[0].init.headers["x-phanthy-client-version"], undefined, "数据面 4 头口径不带版本头")
+  assert.equal(calls[0].init.headers["x-phanthy-cli-device"], undefined, "数据面 4 头口径不带设备头")
   assert.ok(!String(calls[0].init.headers["user-agent"]).startsWith("magpie"))
   assert.ok(calls[0].init.signal, "每个请求都必须带超时 signal")
   assert.equal(calls[0].init.redirect, "manual", "数据面不得自动跟随跨站重定向")

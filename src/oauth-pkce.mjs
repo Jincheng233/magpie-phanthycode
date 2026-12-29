@@ -1,8 +1,85 @@
 import { createHash, randomBytes } from "node:crypto"
 import { createServer } from "node:http"
 
-const DEFAULT_TIMEOUT_MS = 300_000
+/** 官方 2.56.3 `Sue=600000`：登录链接 10 分钟有效 */
+export const DEFAULT_TIMEOUT_MS = 600_000
+
+/** 官方 `hasRecentSuccess()`：60 秒内刚换过票就复用，避免反复打 authorize */
+export const RECENT_LOGIN_SUCCESS_MS = 60_000
 const MAX_CODE_LENGTH = 4096
+
+let recentSuccessAt = 0
+
+export function recordLoginSuccess(now = Date.now) {
+  recentSuccessAt = Number(now())
+}
+
+export function resetRecentLoginSuccess() {
+  recentSuccessAt = 0
+}
+
+export function hasRecentSuccess(now = Date.now) {
+  return recentSuccessAt > 0 && Number(now()) - recentSuccessAt < RECENT_LOGIN_SUCCESS_MS
+}
+
+/**
+ * 解析官网成功页的 `code#state` 授权码，也兼容整段回调 URL。
+ *
+ * 官网 `https://code.phanthy.com/oauth/code/success` 在回环回调失败时显示
+ * `<code>#<state>`，用户复制粘贴回来后由客户端拆分并校验 state；
+ * 官方 sidecar `pj1.submit()` 也是 `trim().split("#")`，且 state 必须等于本次登录的 state。
+ */
+/**
+ * strictState=true（或 parseAuthorizationCodeInputStrict）：传入 expectedState 时必须解析出非空 state
+ * 且严格相等，否则抛错；无期望 state 时才允许空 state。
+ *
+ * 兼容说明：宿主 index.mjs 的 callback(code) 目前仍以裸 code 回填本次 state（见 index.mjs:587），
+ * 现有测试大量依赖该路径；因此默认保留裸 code 回填，待宿主与测试同步切到 code#state 后
+ * 把 strictState 默认值翻成 true 即可。
+ */
+export function parseAuthorizationCodeInput(raw, expectedState, { strictState = false } = {}) {
+  const text = String(raw ?? "").trim()
+  if (!text) throw new Error("授权信息为空：请粘贴浏览器成功页完整的 code#state")
+  if (text.length > MAX_CODE_LENGTH * 2) throw new Error("授权信息过长")
+
+  let code = ""
+  let state = ""
+  if (/^https?:\/\//i.test(text)) {
+    let url
+    try {
+      url = new URL(text)
+    } catch {
+      throw new Error("授权回调链接格式不正确")
+    }
+    code = url.searchParams.get("code") ?? ""
+    state = url.searchParams.get("state") ?? ""
+    if (url.searchParams.get("error")) {
+      throw new Error(`OAuth 返回错误：${url.searchParams.get("error")}`)
+    }
+  } else if (text.includes("#")) {
+    const parts = text.split("#")
+    if (parts.length !== 2) throw new Error("授权信息格式不对：应为 <code>#<state>")
+    code = parts[0].trim()
+    state = parts[1].trim()
+  } else {
+    code = text
+  }
+
+  if (!code || code.length > MAX_CODE_LENGTH) throw new Error("授权信息里没有有效 code")
+  if (expectedState) {
+    if (strictState && !state) {
+      throw new Error("授权信息缺少 state：请粘贴浏览器成功页完整的 code#state")
+    }
+    if (state && state !== expectedState) {
+      throw new Error("授权信息里的 state 不属于本次登录（可能复制了上一次成功页），请重新登录")
+    }
+  }
+  return { code, state: state || (strictState ? "" : String(expectedState ?? "")) }
+}
+
+export function parseAuthorizationCodeInputStrict(raw, expectedState) {
+  return parseAuthorizationCodeInput(raw, expectedState, { strictState: true })
+}
 
 export function generatePkce() {
   const verifier = randomBytes(32).toString("base64url")

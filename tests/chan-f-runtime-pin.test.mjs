@@ -6,13 +6,9 @@
 //   · activityStore bundle 的 `_()` = base64url(18 随机字节) → 24 字符；推理面 nonce 仍是 24 字节 → 32 字符
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-chan-f-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
+const home = useTempHome("pw-chan-f-")
 
 const { PhanthyCodeAuthPlugin } = await import("../index.mjs")
 const { OFFICIAL_SDK_RUNTIME_VERSION, officialSdkHeaders } = await import("../src/http.mjs")
@@ -74,7 +70,6 @@ test("推理请求发出的 x-stainless-runtime-version 不是宿主 process.ver
   })
   assert.equal(calls[0].init.headers["x-stainless-runtime-version"], "v24.3.0")
   assert.notEqual(calls[0].init.headers["x-stainless-runtime-version"], process.version)
-  rmSync(home, { recursive: true, force: true })
 })
 
 test("账号面注册 nonce 为 18 字节（24 字符 base64url），与官方桌面端一致", () => {

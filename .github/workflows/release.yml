@@ -71,6 +71,15 @@ jobs:
             echo "没有可自动运行的语义测试" >&2
             exit 1
           fi
+          if [ -f scripts/check-docs.mjs ]; then
+            node scripts/check-docs.mjs
+          fi
+          if [ -f scripts/privacy-scan.mjs ]; then
+            node scripts/privacy-scan.mjs
+          fi
+          if [ -f scripts/contract-diff.mjs ]; then
+            node scripts/contract-diff.mjs --constants-only
+          fi
           npm pack --dry-run
 
   release:

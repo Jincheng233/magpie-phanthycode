@@ -1,12 +1,8 @@
-import test, { after, beforeEach } from "node:test"
+import test, { beforeEach } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-loader-bind-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
+const home = useTempHome("pw-loader-bind-")
 
 const { PhanthyCodeAuthPlugin } = await import("../index.mjs")
 const { _resetInflight } = await import("../src/production-auth.mjs")
@@ -14,7 +10,6 @@ const { clearInstallation } = await import("../src/device-key.mjs")
 const { PROFILE_PATH } = await import("../src/phanthy-api.mjs")
 const { REGISTER_PATH } = await import("../src/registration.mjs")
 
-after(() => rmSync(home, { recursive: true, force: true }))
 beforeEach(() => _resetInflight())
 
 const AUTH = { type: "oauth", access: "access-test", uid: "acct-bind" }

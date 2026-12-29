@@ -29,6 +29,8 @@ import {
   currentClientVersion,
   defaultDeviceHeader,
   deviceIpCandidates,
+  inferenceHeaders,
+  officialDeviceHeader,
   resetDeviceHeaderCache,
 } from "../src/http.mjs"
 
@@ -148,7 +150,7 @@ test("dataUserAgent：缺参或坏值一律回落基线，不会拼出畸形 UA"
   assert.equal(dataUserAgent(""), `phanthy-code-cli/${BASE_CLIENT_VERSION}`)
 })
 
-test("http.mjs 的版本三处同源：UA / 版本头 / 设备头 cliVersion", () => {
+test("http.mjs 的版本同源：数据面 UA 与推理面版本头用 OFFICIAL_APP_VERSION，设备头 cliVersion 固定 Claude CLI 2.1.92", () => {
   assert.equal(OFFICIAL_UA, OFFICIAL_DATA_UA)
   assert.equal(OFFICIAL_UA, `phanthy-code-cli/${OFFICIAL_APP_VERSION}`)
   assert.equal(currentClientVersion(), OFFICIAL_APP_VERSION)
@@ -157,51 +159,67 @@ test("http.mjs 的版本三处同源：UA / 版本头 / 设备头 cliVersion", (
 
   const headers = baseHeaders()
   assert.equal(headers["user-agent"], OFFICIAL_UA)
-  assert.equal(headers["x-phanthy-client-version"], OFFICIAL_APP_VERSION)
-  const device = JSON.parse(Buffer.from(headers["x-phanthy-cli-device"], "base64url").toString("utf8"))
-  assert.equal(device.cliVersion, OFFICIAL_APP_VERSION)
+  assert.equal(headers["x-phanthy-client-version"], undefined, "数据面 4 头口径不带版本头")
+  assert.equal(headers["x-phanthy-cli-device"], undefined, "数据面 4 头口径不带设备头")
+
+  const inference = inferenceHeaders()
+  assert.equal(inference["user-agent"], OFFICIAL_INFERENCE_UA)
+  assert.equal(inference["x-phanthy-client-version"], OFFICIAL_APP_VERSION)
+
+  const device = JSON.parse(Buffer.from(officialDeviceHeader(), "base64url").toString("utf8"))
+  assert.equal(device.cliVersion, "2.1.92", "设备头里的 cliVersion 是 Claude CLI 版本，不是桌面端版本")
+  assert.notEqual(device.cliVersion, OFFICIAL_APP_VERSION)
   assert.equal(device.version, 1)
   // 推理面是另一条版本线，不能与数据面混用
   assert.notEqual(OFFICIAL_INFERENCE_UA, OFFICIAL_UA)
-  assert.match(OFFICIAL_INFERENCE_UA, /^claude-cli\//)
+  assert.equal(OFFICIAL_INFERENCE_UA, "claude-cli/2.1.92 (external, cli)")
 })
 
-test("baseHeaders 只发官方那 6 个头，且不带任何浏览器指纹", () => {
+test("baseHeaders 只发官方数据面那 4 个头，且不带任何浏览器指纹", () => {
   const headers = baseHeaders({ accept: "text/html" })
   assert.deepEqual(Object.keys(headers).sort(), [
     "accept",
     "user-agent",
     "x-app",
-    "x-phanthy-cli-device",
     "x-phanthy-client-source",
-    "x-phanthy-client-version",
   ])
   assert.equal(headers.accept, "text/html", "extra 必须能覆盖默认值")
+  assert.equal(headers["x-phanthy-client-version"], undefined)
+  assert.equal(headers["x-phanthy-cli-device"], undefined)
   for (const key of Object.keys(headers)) {
     assert.ok(!/^sec-|^sec-ch-|accept-language|accept-encoding/.test(key), `不该发浏览器头：${key}`)
   }
 })
 
-test("deviceIpCandidates：丢掉回环 / APIPA / internal，去重后按网卡顺序取前 4", () => {
+test("deviceIpCandidates：官方 Or4() 不过滤 IP，IPv4 形状校验 + 去重后按网卡顺序取前 256", () => {
   const interfaces = {
     lo: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
     eth0: [
-      { address: "192.168.1.20", family: "IPv4", internal: false },
+      { address: "203.0.113.20", family: "IPv4", internal: false },
       { address: "fe80::1", family: "IPv6", internal: false },
     ],
     wifi: [
-      { address: "10.0.0.8", family: 4, internal: false },
+      { address: "198.51.100.8", family: 4, internal: false },
       { address: "169.254.3.4", family: "IPv4", internal: false },
     ],
     docker: [
-      { address: "172.17.0.1", family: "IPv4", internal: false },
-      { address: "192.168.1.20", family: "IPv4", internal: false },
+      { address: "203.0.113.17", family: "IPv4", internal: false },
+      { address: "203.0.113.20", family: "IPv4", internal: false },
       { address: "0.0.0.0", family: "IPv4", internal: false },
       { address: "8.8.8.8", family: "IPv4", internal: false },
       { address: "9.9.9.9", family: "IPv4", internal: false },
     ],
   }
-  assert.deepEqual(deviceIpCandidates(interfaces), ["192.168.1.20", "10.0.0.8", "172.17.0.1", "8.8.8.8"])
+  const expected = ["127.0.0.1", "203.0.113.20", "198.51.100.8", "169.254.3.4", "203.0.113.17", "0.0.0.0", "8.8.8.8", "9.9.9.9"]
+  assert.deepEqual(deviceIpCandidates(interfaces), expected)
+
+  const many = { eth0: Array.from({ length: 300 }, (_, i) => ({ family: "IPv4", address: `203.0.${Math.floor(i / 250)}.${i % 250}` })) }
+  assert.equal(deviceIpCandidates(many).length, 256, "上限对齐官方 Or4() 的 256 个候选")
+  assert.deepEqual(
+    deviceIpCandidates({ eth0: [{ family: "IPv4", address: "999.1.2.3" }, { family: "IPv4", address: "not-an-ip" }] }),
+    [],
+    "非法 IPv4 字符串必须排除，合法 IP（含回环/APIPA/internal）一律保留",
+  )
   assert.deepEqual(deviceIpCandidates({}), [])
   assert.deepEqual(deviceIpCandidates(null), [])
 })
@@ -211,16 +229,16 @@ test("defaultDeviceHeader：60 秒内复用，过期后按新网卡重算", () =
   const at = (list) => () => list
   try {
     resetDeviceHeaderCache()
-    os.networkInterfaces = at({ eth0: [{ address: "10.1.2.3", family: "IPv4", internal: false }] })
+    os.networkInterfaces = at({ eth0: [{ address: "203.0.113.2", family: "IPv4", internal: false }] })
     const first = defaultDeviceHeader({ now: () => 1_000_000 })
-    assert.deepEqual(JSON.parse(Buffer.from(first, "base64url").toString("utf8")).ipCandidates, ["10.1.2.3"])
+    assert.deepEqual(JSON.parse(Buffer.from(first, "base64url").toString("utf8")).ipCandidates, ["203.0.113.2"])
 
-    os.networkInterfaces = at({ eth0: [{ address: "10.9.9.9", family: "IPv4", internal: false }] })
+    os.networkInterfaces = at({ eth0: [{ address: "198.51.100.9", family: "IPv4", internal: false }] })
     assert.equal(defaultDeviceHeader({ now: () => 1_030_000 }), first, "TTL 内必须复用同一个头")
 
     const refreshed = defaultDeviceHeader({ now: () => 1_061_000 })
     assert.notEqual(refreshed, first, "超过 60 秒必须重算，避免报的 IP 与实际出口长期不符")
-    assert.deepEqual(JSON.parse(Buffer.from(refreshed, "base64url").toString("utf8")).ipCandidates, ["10.9.9.9"])
+    assert.deepEqual(JSON.parse(Buffer.from(refreshed, "base64url").toString("utf8")).ipCandidates, ["198.51.100.9"])
   } finally {
     os.networkInterfaces = real
     resetDeviceHeaderCache()

@@ -1,13 +1,9 @@
 // 1.0.2 回归：宿主内部头绝不外发；真实宿主调用顺序（ask({}) → authorize(undefined)）仍要带上邀请源。
-import { test, after, afterEach } from "node:test"
+import { test, afterEach } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const HOME_DIR = mkdtempSync(join(tmpdir(), "pw-audit-r11-"))
-process.env.HOME = HOME_DIR
-process.env.USERPROFILE = HOME_DIR
+const HOME_DIR = useTempHome("pw-audit-r11-")
 
 const { PhanthyCodeAuthPlugin } = await import("../index.mjs")
 const { BASE, PROVIDER } = await import("../src/context.mjs")
@@ -17,13 +13,13 @@ const { generateEd25519KeyPair } = await import("../src/proof.mjs")
 const { installationIdFromPublicKey } = await import("../src/installation-id.mjs")
 const { fakeInferenceToken } = await import("./helpers/inference-token.mjs")
 
-after(() => rmSync(HOME_DIR, { recursive: true, force: true }))
-
 const openFlows = []
 afterEach(async () => {
   for (const flow of openFlows.splice(0)) {
     try {
-      await flow.callback("cleanup-code")
+      // 失败回调按官方语义保留 loopback；用同 state 重贴成功让 listener 正常收尾
+      const state = new URL(flow.url).searchParams.get("state") ?? ""
+      await flow.callback(`cleanup-code#${state}`)
     } catch {
     }
   }
@@ -48,6 +44,10 @@ function makeFetch() {
     const path = new URL(url).pathname
     calls.push({ url, path, init, method: String(init?.method ?? "GET").toUpperCase() })
     if (path.startsWith("/r/")) return new Response(shareHtml(path.slice(3)), { status: 200 })
+    if (path === "/oauth/token") {
+      return json({ access_token: "cleanup-access", refresh_token: "cleanup-refresh", expires_in: 3600 })
+    }
+    if (path === "/api/oauth/profile") return json({ account: { uuid: "scope-cleanup" } })
     return json({})
   }
   fetchImpl.calls = calls
@@ -110,6 +110,7 @@ test("R11-1 出站头不含任何 x-magpie-*（宿主内部头不外泄）", asy
       "x-magpie-caller-via": "magpie",
       "x-phanthycode-session": "should-be-dropped",
       "x-anthropic-beta": "keep-me",
+      "x-custom-upstream": "keep-me",
     }),
     body: "{}",
   })
@@ -117,9 +118,12 @@ test("R11-1 出站头不含任何 x-magpie-*（宿主内部头不外泄）", asy
   assert.equal(seen.length, 1, "应只发一次上游请求")
   const keys = [...seen[0].headers.keys()]
   assert.deepEqual(keys.filter((k) => k.startsWith("x-magpie-")), [], `宿主头外泄：${keys.join(",")}`)
-  assert.equal(seen[0].headers.get("x-anthropic-beta"), "keep-me", "普通上游头必须保留")
+  assert.equal(seen[0].headers.get("x-anthropic-beta"), null, "按报告 6.2 丢弃宿主 x-anthropic-beta")
+  assert.equal(seen[0].headers.get("x-custom-upstream"), "keep-me", "普通上游头必须保留")
   assert.equal(seen[0].headers.get("x-phanthycode-session"), null, "会话头继续丢弃")
-  assert.ok(seen[0].headers.get("x-phanthy-cli-device"), "官方设备头必须在")
+  assert.equal(seen[0].headers.get("x-phanthy-cli-device"), null, "A 路推理面按官方口径不发设备头")
+  assert.equal(seen[0].headers.get("anthropic-dangerous-direct-browser-access"), "true")
+  assert.equal(seen[0].headers.get("x-stainless-timeout"), "600")
 })
 
 test("R11-2 真实宿主顺序 ask({}) → authorize(undefined)：仍抓 /r/ 并带 referral_state", async () => {

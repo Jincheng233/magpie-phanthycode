@@ -1,12 +1,8 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const sandbox = mkdtempSync(join(tmpdir(), "invite-protocol-"))
-process.env.HOME = sandbox
-process.env.USERPROFILE = sandbox
+const sandbox = useTempHome("invite-protocol-")
 
 const invite = await import("../src/invite.mjs")
 const {

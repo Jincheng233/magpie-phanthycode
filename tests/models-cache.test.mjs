@@ -1,16 +1,10 @@
-import test, { after } from "node:test"
+import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-models-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
+const home = useTempHome("pw-models-")
 
 const { PhanthyCodeAuthPlugin } = await import("../index.mjs")
-
-after(() => rmSync(home, { recursive: true, force: true }))
 
 const AUTH = { type: "oauth", access: "access-test", uid: "acct-a" }
 

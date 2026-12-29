@@ -38,8 +38,6 @@ const ENDPOINTISH = /端点|endpoint|不支持|unsupported|not_found|Not Found/i
 const VAGUE_MESSAGE =
   /^(?:服务异常|系统异常|系统错误|出错了|未知错误|上游错误|请求失败|AI服务异常|error|failed|unknown error|oops)$/i;
 
-let CODES_SET = new Set(FALLBACK_CODES);
-
 function fail(msg) {
   console.error(msg);
   process.exit(1);
@@ -98,6 +96,26 @@ function matchParen(src, openIdx) {
   return -1;
 }
 
+function matchBrace(src, openIdx) {
+  let depth = 0;
+  let quote = "";
+  for (let i = openIdx; i < src.length; i += 1) {
+    const c = src[i];
+    if (quote) {
+      if (c === "\\") { i += 1; continue; }
+      if (c === quote) quote = "";
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") { quote = c; continue; }
+    if (c === "{") depth += 1;
+    else if (c === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 function splitArgs(src, openIdx, closeIdx) {
   const args = [];
   let depth = 0;
@@ -123,16 +141,32 @@ function splitArgs(src, openIdx, closeIdx) {
   return args;
 }
 
-function lineOf(src, idx) {
-  return src.slice(0, idx).split("\n").length;
+/** 预计算每行起点，O(log n) 反查行号，避免逐次 slice().split() 的 O(n²) */
+function lineStartsOf(src) {
+  const starts = [0];
+  for (let i = 0; i < src.length; i += 1) {
+    if (src[i] === "\n") starts.push(i + 1);
+  }
+  return starts;
+}
+
+function lineOf(starts, idx) {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (starts[mid] <= idx) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo + 1;
+}
+
+function linesOf(src) {
+  return src.split("\n");
 }
 
 function failuresIn(results, rule) {
   return results.filter((r) => r.rule === rule && !r.ok).length;
-}
-
-function lineText(src, lineNo) {
-  return (src.split("\n")[lineNo - 1] || "").trim();
 }
 
 function nearestFn(src, idx) {
@@ -142,15 +176,135 @@ function nearestFn(src, idx) {
   return last ? (last[1] || last[2]) : "(顶层)";
 }
 
-function isCommentLine(src, idx) {
-  const start = src.lastIndexOf("\n", idx) + 1;
-  const line = src.slice(start, src.indexOf("\n", idx) === -1 ? src.length : src.indexOf("\n", idx)).trim();
+function isCommentLine(lines, idx, starts) {
+  const ln = lineOf(starts, idx);
+  const line = (lines[ln - 1] || "").trim();
   return line.startsWith("//") || line.startsWith("*") || line.startsWith("/*");
 }
 
-function checkFile(file, src) {
+/** 抽取源码里真实的字符串字面量内容（跳过注释与正则），用于 R9 词表覆盖判定 */
+function stringLiteralsOf(src) {
+  const out = new Set();
+  let i = 0;
+  const n = src.length;
+  let lastCode = "";
+  const regexAllowed = () => {
+    if (!lastCode) return true;
+    if (/^[=(,:;[!&|?{}+\-*%^~<>]$/.test(lastCode)) return true;
+    return /^(?:return|yield|case|throw|typeof|in|of|new|delete|void|await|else|do)$/.test(lastCode);
+  };
+  while (i < n) {
+    const c = src[i];
+    const next = src[i + 1];
+    if (c === "/" && next === "/") {
+      i += 2;
+      while (i < n && src[i] !== "\n") i += 1;
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      i += 2;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) i += 1;
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") {
+      const quote = c;
+      let val = "";
+      i += 1;
+      while (i < n) {
+        const ch = src[i];
+        if (ch === "\\") {
+          const esc = src[i + 1];
+          val += esc === "n" ? "\n" : esc === "t" ? "\t" : (esc ?? "");
+          i += 2;
+          continue;
+        }
+        if (ch === quote) { i += 1; break; }
+        val += ch;
+        i += 1;
+      }
+      out.add(val);
+      lastCode = "str";
+      continue;
+    }
+    if (c === "/" && regexAllowed()) {
+      i += 1;
+      let inClass = false;
+      while (i < n) {
+        const ch = src[i];
+        if (ch === "\\") { i += 2; continue; }
+        if (ch === "\n") break;
+        if (ch === "[") inClass = true;
+        else if (ch === "]") inClass = false;
+        else if (ch === "/" && !inClass) { i += 1; break; }
+        i += 1;
+      }
+      lastCode = "regex";
+      continue;
+    }
+    if (/[A-Za-z0-9_$]/.test(c)) {
+      const start = i;
+      while (i < n && /[\w$]/.test(src[i])) i += 1;
+      lastCode = src.slice(start, i);
+      continue;
+    }
+    if (!/\s/.test(c)) lastCode = c;
+    i += 1;
+  }
+  return out;
+}
+
+/** 401 分支响应头必须显式设置为字面量 "kept"（不能只是出现头名，也不能是 expired 等其他值） */
+const HEADER_ASSIGN =
+  /(?:set|append)\s*\(\s*["']x-magpie-sign-in["']\s*,\s*([^)\n]+?)\s*\)|["']x-magpie-sign-in["']\s*:\s*([^,\n}]+)/gi;
+const RETURNS_RESPONSE = /\breturn\s+(?:await\s+)?(?:res|response|classified|new\s+Response|withSignInHint)\b/;
+const CLASSIFIER_401 =
+  /\bcase\s+401\s*:|(?<![.\w$])(?:Number\(status\)|s|status)\s*===\s*401\b|(?<![.\w$])status\s*!==\s*401\b|\bisLoginBroken\(\s*401\b/;
+
+function check401R5(src, lines, starts, rel) {
   const results = [];
-  const rel = path.basename(file);
+  const badHeaders = [];
+  HEADER_ASSIGN.lastIndex = 0;
+  let h;
+  while ((h = HEADER_ASSIGN.exec(src)) !== null) {
+    if (isCommentLine(lines, h.index, starts)) continue;
+    const value = (h[1] ?? h[2] ?? "").trim();
+    if (!/^["']kept["']$/.test(value)) {
+      badHeaders.push({ line: lineOf(starts, h.index), value });
+    }
+  }
+  const sites = [...src.matchAll(/\b401\b/g)].filter((m) => !isCommentLine(lines, m.index, starts));
+  const passthrough = sites.filter((m) => {
+    const ctx = src.slice(Math.max(0, m.index - 60), m.index + 120);
+    if (CLASSIFIER_401.test(ctx)) return false;
+    const around = lines.slice(Math.max(0, lineOf(starts, m.index) - 2), lineOf(starts, m.index) + 4).join("\n");
+    return RETURNS_RESPONSE.test(around) || /\bstatus\s*:\s*401\b/.test(around);
+  });
+  // 只在存在 401 响应透传的文件里严格判头值；纯错误分类/通用 errorResponse 转发器不误伤
+  if (!passthrough.length) return results;
+
+  for (const { line, value } of badHeaders) {
+    results.push({
+      rule: "R5", ok: false, file: rel, line,
+      message: `401 分支的 \`x-magpie-sign-in\` 实际值是 ${value}（应为 "kept"）—— 非登录失效分支不能把整账号打掉`,
+    });
+  }
+  if (passthrough.length > 0 && badHeaders.length === 0 && !/["']kept["']/.test(src)) {
+    results.push({
+      rule: "R5", ok: false, file: rel, line: lineOf(starts, passthrough[0].index),
+      message: "401 分支透传响应但未显式设置 `x-magpie-sign-in: kept` —— 上游对单个模型回 401 会停掉整个账号",
+    });
+  }
+  if (!results.length) {
+    results.push({ rule: "R5", ok: true, file: rel, line: 0, message: "401/403 的非登录分支带 `x-magpie-sign-in: kept`" });
+  }
+  return results;
+}
+
+function checkFile(file, rel, src, CODES_SET) {
+  const results = [];
+  const lines = linesOf(src);
+  const starts = lineStartsOf(src);
 
   const calls = [...src.matchAll(/\berrorResponse\s*\(/g)];
   for (const m of calls) {
@@ -158,7 +312,7 @@ function checkFile(file, src) {
     const close = matchParen(src, open);
     if (close < 0) continue;
     const args = splitArgs(src, open, close);
-    const ln = lineOf(src, m.index);
+    const ln = lineOf(starts, m.index);
     if (args.length < 3) {
       results.push({
         rule: "R1", ok: false, file: rel, line: ln,
@@ -177,7 +331,7 @@ function checkFile(file, src) {
       }
     }
     const whole = args.join(" ");
-    const ctx = src.split("\n").slice(ln - 2, ln + 2).join(" ");
+    const ctx = lines.slice(Math.max(0, ln - 2), ln + 2).join(" ");
     if (/\b404\b/.test(whole) && ENDPOINTISH.test(ctx) && !MODELISH.test(ctx)) {
       results.push({
         rule: "R4", ok: false, file: rel, line: ln,
@@ -195,11 +349,11 @@ function checkFile(file, src) {
     return /new ApiError\s*\(|errorResponse\s*\(|error\s*:\s*\{/.test(ctx);
   };
   for (const m of src.matchAll(/\bcode\s*[:=]\s*["'`]([a-z0-9_]+)["'`]/g)) {
-    if (isCommentLine(src, m.index)) continue;
+    if (isCommentLine(lines, m.index, starts)) continue;
     if (!isMagpieCodeSite(src, m.index)) continue;
     if (!CODES_SET.has(m[1])) {
       results.push({
-        rule: "R2", ok: false, file: rel, line: lineOf(src, m.index),
+        rule: "R2", ok: false, file: rel, line: lineOf(starts, m.index),
         message: `code 字段/赋值里的 code "${m[1]}" 不在词表里 —— 要么改成词表内的，要么升级 ERROR-CODES.md §3`,
       });
     }
@@ -211,7 +365,7 @@ function checkFile(file, src) {
     for (const lit of block.matchAll(/["'`]([a-z0-9_]+)["'`]/g)) {
       if (!CODES_SET.has(lit[1])) {
         results.push({
-          rule: "R2", ok: false, file: rel, line: lineOf(src, m.index),
+          rule: "R2", ok: false, file: rel, line: lineOf(starts, m.index),
           message: `code 白名单初始化里的 "${lit[1]}" 不在词表里`,
         });
       }
@@ -219,32 +373,25 @@ function checkFile(file, src) {
   }
 
   for (const m of src.matchAll(/\breturn\s+["'`]([a-z0-9_]+)["'`]/g)) {
-    if (isCommentLine(src, m.index)) continue;
+    if (isCommentLine(lines, m.index, starts)) continue;
     const fn = nearestFn(src, m.index);
     if (!/code/i.test(fn)) continue;
     if (!CODES_SET.has(m[1])) {
       results.push({
-        rule: "R2", ok: false, file: rel, line: lineOf(src, m.index),
+        rule: "R2", ok: false, file: rel, line: lineOf(starts, m.index),
         message: `${fn}() 返回的 code "${m[1]}" 不在词表里（return 形态最容易被漏检）`,
       });
     }
   }
 
-  if (/\b401\b/.test(src) && /\breturn\s+res\b/.test(src) && !/x-magpie-sign-in/i.test(src)) {
-    results.push({
-      rule: "R5", ok: false, file: rel, line: lineOf(src, src.search(/\b401\b/)),
-      message: "存在 401 透传分支但没有 `x-magpie-sign-in: kept` —— 上游对单个模型回 401 会停掉整个账号",
-    });
-  } else if (/x-magpie-sign-in/i.test(src)) {
-    results.push({ rule: "R5", ok: true, file: rel, line: 0, message: "401/403 的非登录分支带 `x-magpie-sign-in: kept`" });
-  }
+  results.push(...check401R5(src, lines, starts, rel));
 
   for (const m of src.matchAll(/(?:errorResponse|new ApiError)\s*\(\s*(["'`])([\s\S]{0,80}?)\1/g)) {
-    if (isCommentLine(src, m.index)) continue;
+    if (isCommentLine(lines, m.index, starts)) continue;
     const text = m[2].trim();
     if (VAGUE_MESSAGE.test(text)) {
       results.push({
-        rule: "R7", ok: false, file: rel, line: lineOf(src, m.index),
+        rule: "R7", ok: false, file: rel, line: lineOf(starts, m.index),
         message: `message 是空泛措辞「${text}」—— 保留上游原文或写清真实原因`,
       });
     }
@@ -254,15 +401,15 @@ function checkFile(file, src) {
     const window = src.slice(m.index, m.index + 260);
     if (!/\bstatus\b/.test(window)) {
       results.push({
-        rule: "R6", ok: false, file: rel, line: lineOf(src, m.index),
+        rule: "R6", ok: false, file: rel, line: lineOf(starts, m.index),
         message: `流式错误帧缺 status 字段（宿主拿不到判据）`,
       });
     }
   }
 
   for (const m of src.matchAll(/\b(?:timeout|idle|deadline|wallclock)\b/gi)) {
-    const ln = lineOf(src, m.index);
-    const ctx = src.split("\n").slice(ln - 1, ln + 2).join(" ");
+    const ln = lineOf(starts, m.index);
+    const ctx = lines.slice(Math.max(0, ln - 1), ln + 2).join(" ");
     if (/\b502\b/.test(ctx)) {
       results.push({
         rule: "R8", ok: false, file: rel, line: ln,
@@ -288,9 +435,12 @@ export function scanErrorCodes(dir) {
   const files = targets(dir);
   if (!files.length) return [];
   const { codes, source } = readCodes(dir);
-  CODES_SET = new Set(codes);
+  const CODES_SET = new Set(codes);
   const all = [];
-  for (const file of files) all.push(...checkFile(file, fs.readFileSync(file, "utf8")));
+  for (const file of files) {
+    const rel = path.relative(dir, file).split(path.sep).join("/");
+    all.push(...checkFile(file, rel, fs.readFileSync(file, "utf8"), CODES_SET));
+  }
 
   const RULE_LABEL = {
     R2: "code 全在词表内（code 字段 / return / 白名单三种形态）",
@@ -307,8 +457,11 @@ export function scanErrorCodes(dir) {
 
   const tests = testFiles(dir);
   if (tests.length) {
-    const blob = tests.map((f) => fs.readFileSync(f, "utf8")).join("\n");
-    const missing = codes.filter((code) => !blob.includes(`"${code}"`) && !blob.includes(`'${code}'`));
+    const literals = new Set();
+    for (const f of tests) {
+      for (const lit of stringLiteralsOf(fs.readFileSync(f, "utf8"))) literals.add(lit);
+    }
+    const missing = codes.filter((code) => !literals.has(code));
     all.push({
       rule: "R9",
       ok: missing.length === 0,

@@ -1,12 +1,8 @@
-import test, { after, beforeEach } from "node:test"
+import test, { beforeEach } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-plan-refusal-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
+const home = useTempHome("pw-plan-refusal-")
 
 const { PhanthyCodeAuthPlugin } = await import("../index.mjs")
 const { _resetInflight } = await import("../src/production-auth.mjs")
@@ -15,7 +11,6 @@ const { generateEd25519KeyPair } = await import("../src/proof.mjs")
 const { installationIdFromPublicKey } = await import("../src/installation-id.mjs")
 const { fakeInferenceToken } = await import("./helpers/inference-token.mjs")
 
-after(() => rmSync(home, { recursive: true, force: true }))
 beforeEach(() => _resetInflight())
 
 const AUTH = { type: "oauth", access: "access-test" }

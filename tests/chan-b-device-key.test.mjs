@@ -7,15 +7,13 @@
  *  - uid 漂移（refresh 轮换）后在同一账号作用域下铸出第二把 installationId → 第二次注册 409；
  *  - 注册失败后 inference 公钥已换新、服务端票还绑旧公钥 → isInferenceTokenExpired 永真，推理全挂。
  */
-import test, { after } from "node:test"
+import test from "node:test"
 import assert from "node:assert/strict"
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { existsSync, mkdirSync, statSync } from "node:fs"
 import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-chan-b-device-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
+const home = useTempHome("pw-chan-b-device-")
 
 const {
   createInstallation,
@@ -27,10 +25,6 @@ const {
   restoreInferenceKey,
   saveInstallation,
 } = await import("../src/device-key.mjs")
-
-after(() => {
-  rmSync(home, { recursive: true, force: true })
-})
 
 /** 造一条「已注册」的既有身份：account 键 account，作用域 scope。 */
 function seedRecord(account, scope, { registered = true, now = 1_700_000_000_000 } = {}) {

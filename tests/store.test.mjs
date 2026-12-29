@@ -4,7 +4,11 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:f
 import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { Worker } from "node:worker_threads"
+import { useTempHome } from "./helpers/home.mjs"
 import { calendar, fileOf, readJson, writeJson } from "../src/store.mjs"
+
+// fileOf() 基于 homedir()：隔离到临时 HOME，避免读到或写进宿主真实缓存目录。
+useTempHome("scaffold-store-home-")
 
 function temporaryDirectory(t) {
   const dir = mkdtempSync(join(tmpdir(), "scaffold-store-"))

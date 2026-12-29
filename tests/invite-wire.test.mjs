@@ -1,12 +1,10 @@
-import { test, beforeEach, afterEach, after } from "node:test"
+import { test, beforeEach, afterEach } from "node:test"
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const HOME_DIR = mkdtempSync(join(tmpdir(), "pw-invite-wire-"))
-process.env.HOME = HOME_DIR
-process.env.USERPROFILE = HOME_DIR
+const HOME_DIR = useTempHome("pw-invite-wire-")
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
@@ -18,14 +16,12 @@ const { REFERRAL_ME_PATH, REFERRAL_CODE_PATH } = await import("../src/referrals.
 const { REWARDS_PATH, DAILY_CLAIM_PATH } = await import("../src/activity.mjs")
 const { createInviteSourceStore } = await import("../src/invite-source.mjs")
 const { createInviteStore } = await import("../src/invite.mjs")
-const { saveInstallation } = await import("../src/device-key.mjs")
+const { readInstallation, saveInstallation } = await import("../src/device-key.mjs")
 const { generateEd25519KeyPair } = await import("../src/proof.mjs")
 const { installationIdFromPublicKey } = await import("../src/installation-id.mjs")
 const { fakeInferenceToken } = await import("./helpers/inference-token.mjs")
 
 const OPTION_KEY = "invite_mode"
-
-after(() => rmSync(HOME_DIR, { recursive: true, force: true }))
 
 beforeEach(() => {
   rmSync(join(HOME_DIR, ".cache"), { recursive: true, force: true })
@@ -437,6 +433,12 @@ test("usage 采集：设备已注册且没码 → 一次 /me + 一次 /code；24
   const meCalls = fetchImpl.count(REFERRAL_ME_PATH, "GET")
   assert.ok(meCalls >= 1, "先只读资格")
   assert.equal(fetchImpl.count(REFERRAL_CODE_PATH, "POST"), 1, "合格才取码")
+  const codeCall = fetchImpl.calls.find((c) => c.path === REFERRAL_CODE_PATH && c.method === "POST")
+  assert.equal(
+    codeCall.init.headers["idempotency-key"],
+    `referral-code:${readInstallation(account).installationId}`,
+    "邀请码幂等键固定为 referral-code:<installationId>，不带时间戳",
+  )
   assert.equal(sources.readCode(account)?.code, "CODE-HARVEST", "码按 uid 落盘")
 
   await plugin.auth.usage(getAuth, { id: PROVIDER })

@@ -8,12 +8,25 @@ export const CREDENTIAL_FILE = ".credentials.json"
 
 export const OAUTH_NODE = "claudeAiOauth"
 
-export function credentialsFile(home = homedir()) {
-  return join(home, CREDENTIAL_DIR, CREDENTIAL_FILE)
+export const CONFIG_DIR_ENV = "PHANTHY_CONFIG_DIR"
+
+/**
+ * 官方 `Ih()` 支持 `PHANTHY_CONFIG_DIR` 覆盖配置目录；导入时按同一口径定位 .credentials.json。
+ */
+export function credentialsFile(home = homedir(), env = process.env) {
+  const override = String(env?.[CONFIG_DIR_ENV] ?? "").trim()
+  return join(override || home, override ? "" : CREDENTIAL_DIR, CREDENTIAL_FILE)
 }
 
-export function candidateFiles(home = homedir()) {
-  return [credentialsFile(home)]
+export function candidateFiles(home = homedir(), env = process.env) {
+  const override = String(env?.[CONFIG_DIR_ENV] ?? "").trim()
+  const out = [credentialsFile(home, env)]
+  // PHANTHY_CONFIG_DIR 覆盖时再补默认落点作为兜底；未覆盖时 credentialsFile(home, env)
+  // 本身就是 ~/.phanthy-code/.credentials.json，不能重复塞同一个候选。
+  if (override) {
+    out.push(join(home, CREDENTIAL_DIR, CREDENTIAL_FILE))
+  }
+  return out
 }
 
 export class LocalImportError extends Error {
@@ -59,8 +72,18 @@ export function oauthNode(config) {
 export function remainingSeconds(expiresAt, now = Date.now()) {
   const ms = Number(expiresAt)
   if (!Number.isFinite(ms) || ms <= 0) return null
-  return Math.round((ms - now()) / 1000)
+  return Math.round((ms - nowMs(now)) / 1000)
 }
+
+/** 统一 now 为函数，同时兼容直接传数值时间戳 */
+function nowMs(now = Date.now) {
+  const raw = typeof now === "function" ? now() : now === undefined ? Date.now() : now
+  const ms = Number(raw)
+  return Number.isFinite(ms) ? ms : Date.now()
+}
+
+// 已解析的凭据对象只保存在 WeakMap，绝不挂到 detection 返回值上（防 token 泄露到摘要/日志）。
+const parsedEntries = new WeakMap()
 
 export function classifyCredential(config, { now = Date.now } = {}) {
   if (!config || typeof config !== "object") {
@@ -145,7 +168,8 @@ export function detectLocalLogin({
   now = Date.now,
   readFile = (path) => readFileSync(path, "utf8"),
   exists = (path) => existsSync(path),
-  files = candidateFiles(home),
+  env = process.env,
+  files = candidateFiles(home, env),
 } = {}) {
   const candidates = []
   for (const file of files) {
@@ -154,6 +178,7 @@ export function detectLocalLogin({
     if (present) {
       try {
         const parsed = JSON.parse(readFile(file))
+        parsedEntries.set(entry, parsed)
         entry.shape = describe(parsed)
         entry.classification = classifyCredential(parsed, { now })
       } catch (error) {
@@ -179,8 +204,9 @@ export function readImportedAccess({
   now = Date.now,
   readFile = (path) => readFileSync(path, "utf8"),
   exists = (path) => existsSync(path),
+  env = process.env,
 } = {}) {
-  const detection = detectLocalLogin({ home, now, readFile, exists })
+  const detection = detectLocalLogin({ home, now, readFile, exists, env })
   const entry = detection.candidate
   if (!entry) {
     const expired = detection.candidates.find((item) => item.classification?.kind === "cloud_access_expired")
@@ -201,7 +227,8 @@ export function readImportedAccess({
     )
   }
 
-  const parsed = JSON.parse(readFile(entry.file))
+  // 复用 detectLocalLogin 已经解析出的对象，避免二次读盘 + JSON.parse
+  const parsed = parsedEntries.get(entry) ?? JSON.parse(readFile(entry.file))
   const node = oauthNode(parsed)
   const hit = dig(node, ACCESS_KEYS)
   const access = typeof hit?.value === "string" ? hit.value.trim() : ""
@@ -216,7 +243,7 @@ export function readImportedAccess({
     })
   }
 
-  return { access, expires, remainingSeconds: left, sourceFile: entry.file, importedAt: now() }
+  return { access, expires, remainingSeconds: left, sourceFile: entry.file, importedAt: nowMs(now) }
 }
 
 export function summarizeDetection(detection) {

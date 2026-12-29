@@ -2,6 +2,7 @@
 
 import { readFileSync, readdirSync, statSync } from "node:fs"
 import { join, resolve, relative } from "node:path"
+import { pathToFileURL } from "node:url"
 
 export const CHROME_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -20,9 +21,13 @@ export const OFFICIAL_UA_ALLOWLIST = new Set([
 /**
  * 1.0.5：官方客户端 UA 按**形状**放行。
  * 版本号每几周就随客户端发布前进（实测 2.56.3），写死字面量会让下一次升级直接判红；
- * 这里只认 `phanthy-code-cli/<x.y.z>` 这个官方产品名与版本形状。
+ * 这里只认 `phanthy-code-cli/<x.y.z>` 与官方 Bun `1.3.<x>` 的产品名与版本形状，
+ * 宿主自带的 Bun 1.4+/1.5 等非官方版本仍按运行时默认 UA 拦下。
  */
-export const OFFICIAL_UA_PATTERNS = [/^phanthy-code-cli\/\d{1,3}\.\d{1,3}\.\d{1,3}$/]
+export const OFFICIAL_UA_PATTERNS = [
+  /^phanthy-code-cli\/\d{1,3}\.\d{1,3}\.\d{1,3}$/,
+  /^Bun\/1\.3\.\d{1,3}$/,
+]
 
 function isAllowedUa(value) {
   if (OFFICIAL_UA_ALLOWLIST.has(value)) return true
@@ -50,8 +55,78 @@ function walk(dir, out = []) {
   return out
 }
 
+/** 词法级注释剥离：字符串 / 模板字面量里的 `//` 不会被误当成注释 */
 function stripComments(src) {
-  return src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/[^\n]*/g, "$1")
+  const text = String(src ?? "")
+  const spans = []
+  const n = text.length
+  let i = 0
+  let lastCode = ""
+  const regexAllowed = () => {
+    if (!lastCode) return true
+    if (/^[=(,:;[!&|?{}+\-*%^~<>]$/.test(lastCode)) return true
+    return /^(?:return|yield|case|throw|typeof|in|of|new|delete|void|await|else|do)$/.test(lastCode)
+  }
+  const skipQuoted = (quote) => {
+    i++
+    while (i < n) {
+      const c = text[i]
+      if (c === "\\") { i += 2; continue }
+      i++
+      if (c === quote) break
+    }
+    lastCode = "str"
+  }
+  while (i < n) {
+    const c = text[i]
+    const next = text[i + 1]
+    if (c === "/" && next === "/") {
+      const start = i
+      i += 2
+      while (i < n && text[i] !== "\n") i++
+      spans.push([start, i])
+      continue
+    }
+    if (c === "/" && next === "*") {
+      const start = i
+      i += 2
+      while (i < n && !(text[i] === "*" && text[i + 1] === "/")) i++
+      i = Math.min(n, i + 2)
+      spans.push([start, i])
+      continue
+    }
+    if (c === "'" || c === '"' || c === "`") { skipQuoted(c); continue }
+    if (c === "/" && regexAllowed()) {
+      i++
+      let inClass = false
+      while (i < n) {
+        const ch = text[i]
+        if (ch === "\\") { i += 2; continue }
+        if (ch === "\n") break
+        if (ch === "[") inClass = true
+        else if (ch === "]") inClass = false
+        else if (ch === "/" && !inClass) { i++; break }
+        i++
+      }
+      lastCode = "regex"
+      continue
+    }
+    if (/[A-Za-z0-9_$]/.test(c)) {
+      const start = i
+      while (i < n && /[\w$]/.test(text[i])) i++
+      lastCode = text.slice(start, i)
+      continue
+    }
+    if (!/\s/.test(c)) lastCode = c
+    i++
+  }
+  let out = ""
+  let pos = 0
+  for (const [start, end] of spans) {
+    out += text.slice(pos, start) + text.slice(start, end).replace(/[^\n]/g, " ")
+    pos = end
+  }
+  return out + text.slice(pos)
 }
 
 function lineOf(src, index) {
@@ -70,6 +145,53 @@ function joinConcatenated(src, endIdx, first) {
   return out
 }
 
+const OFFICIAL_UA_CONST = /^OFFICIAL_(?:UA|INFERENCE_UA|CODEX_UA|DATA_UA)$/
+
+function importedNames(src) {
+  const out = new Set()
+  const re = /^\s*import\s*\{([^}]*)\}\s*from\s*["'][^"']+["']/gm
+  for (const m of src.matchAll(re)) {
+    for (const raw of m[1].split(",")) {
+      const name = raw.trim().split(/\s+as\s+/).pop()?.trim()
+      if (name) out.add(name)
+    }
+  }
+  return out
+}
+
+/**
+ * 动态 UA 标识符向上查找赋值：支持 `const UA = "..."`、`UA = "a" + "b"`、
+ * 以及多跳 `UA = OFFICIAL_UA`。
+ * 返回：{ kind: "string", value } / { kind: "dynamic" }（函数计算或跨模块导入的官方常量）
+ *      / { kind: "unresolved" }（解析不出，调用方保留 warn）。
+ */
+function resolveUaIdentifier(src, identifier, imports, seen = new Set()) {
+  if (!identifier || seen.has(identifier)) return { kind: "unresolved" }
+  seen.add(identifier)
+  const esc = identifier.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const assignRe = new RegExp(`(?:\\b(?:const|let|var)\\s+${esc}\\s*=|(?<![.\\w$])${esc}\\s*=(?!=))\\s*`, "g")
+  let result = null
+  for (const m of src.matchAll(assignRe)) {
+    const start = m.index + m[0].length
+    const first = /^([`"'])([\s\S]*?)\1/.exec(src.slice(start))
+    if (first) {
+      const joined = joinConcatenated(src, start + first[0].length, first[2])
+      result = { kind: "string", value: joined.replace(/\$\{[^}]*\}/g, "").trim() }
+      continue
+    }
+    const ident = /^([A-Za-z_$][\w$]*)\b/.exec(src.slice(start))
+    if (ident) {
+      const next = resolveUaIdentifier(src, ident[1], imports, seen)
+      result = next.kind === "unresolved" ? { kind: "dynamic" } : next
+    } else {
+      result = { kind: "dynamic" }
+    }
+  }
+  if (result) return result
+  if (imports.has(identifier) || OFFICIAL_UA_CONST.test(identifier)) return { kind: "dynamic" }
+  return { kind: "unresolved" }
+}
+
 function hasRemoteUrl(src) {
   const urls = src.match(/https?:\/\/[^\s"'`)]+/g) ?? []
   return urls.some((u) => !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+|:\$\{[^}]*\})?(?:[/?#]|$)/i.test(u))
@@ -84,6 +206,7 @@ export function scanUserAgents(root) {
     const raw = readFileSync(file, "utf8")
     const src = stripComments(raw)
     const found = []
+    const imports = importedNames(src)
     let sawUA = false
 
     for (const re of UA_PATTERNS) {
@@ -98,7 +221,23 @@ export function scanUserAgents(root) {
     }
 
     UA_REFERENCE.lastIndex = 0
-    if (UA_REFERENCE.test(src)) sawUA = true
+    let m
+    while ((m = UA_REFERENCE.exec(src)) !== null) {
+      const ident = m[1] || m[2]
+      const resolved = resolveUaIdentifier(src, ident, imports)
+      if (resolved.kind === "string") {
+        sawUA = true
+        found.push({ value: resolved.value, line: lineOf(src, m.index) })
+      } else if (resolved.kind === "dynamic") {
+        sawUA = true
+      } else {
+        rows.push({
+          level: "warn", file: rel, line: lineOf(src, m.index), value: ident,
+          message: `动态 UA 标识符 ${ident} 向上找不到赋值或导入，无法静态确认是否为官方客户端 UA`,
+          fix: "在该请求的 headers 里显式带官方客户端 UA；若确实来自跨模块常量，人工确认一次",
+        })
+      }
+    }
 
     for (const { value, line } of found) {
       const trimmedValue = value.trim()
@@ -141,7 +280,7 @@ export function scanUserAgents(root) {
   return rows
 }
 
-const isMain = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1].replace(/\\/g, "/")}`).href
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 if (isMain) {
   const arg = process.argv.slice(2).find((a) => !a.startsWith("-"))
   const root = resolve(arg ?? ".")

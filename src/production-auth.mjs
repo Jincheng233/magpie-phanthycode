@@ -1,8 +1,10 @@
 import { ApiError } from "./api.mjs"
+import { clockSkewMsOf } from "./clock-skew.mjs"
 import {
   adoptInstallationByScope,
   ensureInstallation,
   renewInferenceKey,
+  readInstallation,
   restoreInferenceKey,
   saveInstallation,
 } from "./device-key.mjs"
@@ -10,7 +12,9 @@ import { accountScopeOf } from "./credential.mjs"
 import { CODES } from "./http.mjs"
 import { installationIdFromPublicKey } from "./installation-id.mjs"
 import { fetchProfile, registerDevice, requestInferenceToken } from "./phanthy-api.mjs"
-import { DeviceContractPending } from "./registration.mjs"
+import { DeviceContractPending, accountScopeFromProfile } from "./registration.mjs"
+
+export { clockSkewMsOf, DeviceContractPending, accountScopeFromProfile }
 
 export const IDENTITY_POLICY = Object.freeze({
   bindingSigner: "device",
@@ -18,6 +22,7 @@ export const IDENTITY_POLICY = Object.freeze({
   deviceKeyDistinct: true,
 })
 
+/** 按账号串行互斥：ensureInstallationReady 与 refreshInferenceToken 共用，避免公钥/票 TOCTOU。 */
 const inflight = new Map()
 
 export const REGISTRATION_COOLDOWN_MS = 24 * 60 * 60_000
@@ -64,7 +69,34 @@ export function inferenceTokenPayload(token) {
   }
 }
 
-export const INFERENCE_TOKEN_REFRESH_LEAD_MS = 30_000
+/** 官方 `xnr=60000`：推理票到期前 60 秒就预换，避免边界 403 */
+export const INFERENCE_TOKEN_REFRESH_LEAD_MS = 60_000
+
+/**
+ * 桌面会话证明自检，对齐官方 `g2i()` / `l4i()` 的 reason 枚举：
+ * proof_version_mismatch / key_mismatch / exp_missing / clock_skew / expired / malformed / not_issued。
+ */
+export function desktopSessionState(record, { now = Date.now, clockSkewMs = 0, serverTime } = {}) {
+  const token = String(record?.inferenceToken ?? "").trim()
+  if (!token) return { state: "missing", everValid: false, reason: "not_issued" }
+  const payload = inferenceTokenPayload(token)
+  if (!payload) return { state: "invalid", everValid: false, reason: "malformed" }
+  if (payload.proof_version !== 2) return { state: "invalid", everValid: false, reason: "proof_version_mismatch" }
+  const expected = String(record?.inferencePublicKey ?? "").trim()
+  if (expected && String(payload.inference_public_key ?? "") !== expected) {
+    return { state: "invalid", everValid: true, reason: "key_mismatch" }
+  }
+  const exp = Number(payload.exp)
+  if (!Number.isFinite(exp) || exp <= 0) return { state: "invalid", everValid: true, reason: "exp_missing" }
+  const skew = clockSkewMs || clockSkewMsOf({ payload, time: serverTime })
+  const expiresAt = exp * 1000
+  const current = Number(now()) - skew
+  if (expiresAt > current) return { state: "active", everValid: true, reason: "", clockSkewMs: skew, expiresAt }
+  if (Math.abs(expiresAt - current) <= 300_000) {
+    return { state: "active", everValid: true, reason: "clock_skew", clockSkewMs: skew, expiresAt }
+  }
+  return { state: "expired", everValid: true, reason: "expired", clockSkewMs: skew, expiresAt }
+}
 
 export function isInferenceTokenExpired(
   record,
@@ -93,144 +125,199 @@ export function isInstallationReady(record, { now = Date.now } = {}) {
   }
 }
 
-export async function ensureInstallationReady({ account, auth, fetchImpl, now = Date.now, force = false } = {}) {
+/**
+ * 同一账号的串行互斥入口；内部_unlocked 逻辑不再调用加锁函数，避免重入死锁。
+ */
+function withAccountLock(key, fn) {
+  const running = inflight.get(key)
+  if (running) return running
+  const task = Promise.resolve().then(fn)
+  inflight.set(key, task)
+  return task.finally(() => {
+    if (inflight.get(key) === task) inflight.delete(key)
+  })
+}
+
+/**
+ * 落盘前重读校验 inferencePublicKey 未变：并发进程若换了新公钥，绝不能用旧 record 覆盖回去。
+ */
+function assertInferencePublicKeyStable(key, expected, label) {
+  if (!expected) return
+  const current = readInstallation(key)
+  if (!current?.inferencePublicKey || current.inferencePublicKey === expected) return
+  throw new ApiError(
+    `安装记录的 inference 公钥在${label}期间被其他进程改动，拒绝覆盖新公钥；请重试以重新签名或换票。`,
+    { status: 409, code: CODES.concurrencyConflict },
+  )
+}
+
+function saveIfKeyStable(key, record, label) {
+  assertInferencePublicKeyStable(key, record?.inferencePublicKey, label)
+  return saveInstallation(key, record)
+}
+
+export async function ensureInstallationReady({
+  account,
+  auth,
+  fetchImpl,
+  now = Date.now,
+  force = false,
+  signal,
+} = {}) {
   if (typeof account !== "string" || account.trim() === "") {
     throw new ApiError("缺少账号指纹，无法建立设备身份", { status: 400, code: "invalid_request" })
   }
   const key = String(account)
-  const running = inflight.get(key)
-  if (running) return running
-
-  const task = (async () => {
-    let { record } = ensureInstallation({ account: key, now })
-    if (!force && isInstallationReady(record)) return record
-    const needsRegistration = () => force || !record.registeredAt
-
-    if (!force && !record.registeredAt) {
-      const adopted = adoptInstallationByScope(key, accountScopeOf(auth, record))
-      if (adopted) {
-        record = adopted
-        if (isInstallationReady(record)) return record
-      }
-    }
-
-    if (needsRegistration() && !force && !isRegistrationAllowed()) {
-      throw new ApiError(
-        "推理面未接通：设备注册被 `PHANTHY_ALLOW_DEVICE_REGISTER=0` 显式关闭了。" +
-          "去掉这个环境变量（或设成 1）后重新发一次请求。" +
-          "数据面（模型目录 / 额度 / 签到只读）不受影响。",
-        { status: 501, code: "not_implemented" },
-      )
-    }
-
-    if (!record.accountScope) {
-      const profile = await fetchProfile(auth, { fetchImpl })
-      const scope = accountScopeFromProfileLazy(profile)
-      record = saveInstallation(key, { ...record, accountScope: scope })
-    }
-
-    if (!force && !record.registeredAt) {
-      const adopted = adoptInstallationByScope(key, record.accountScope)
-      if (adopted) {
-        record = adopted
-        if (isInstallationReady(record)) return record
-      }
-    }
-
-    if (needsRegistration() && !force && isRegistrationBlocked(record, now)) {
-      throw deviceBindingConflict({
-        installationIdMasked: maskInstallationId(record.installationId),
-        detail: String(record.registrationUnavailableMessage ?? ""),
-      })
-    }
-
-    if (force || !record.registeredAt) {
-      record = renewInferenceKey(key, record, { now })
-      try {
-        const out = await registerDevice({
-          auth,
-          record,
-          policy: IDENTITY_POLICY,
-          sessionKeyPublicKey: record.inferencePublicKey,
-          accountScope: record.accountScope,
-          fetchImpl,
-          now,
-        })
-        record = saveInstallation(key, { ...record, registeredAt: now(), registrationStatus: out?.response?.status ?? 200 })
-      } catch (error) {
-        // 注册失败就把 inference 钥换回旧的一对（renewInferenceKey 留在 previous* 槽里）：
-        // 否则盘上留着一把服务端从未登记的新公钥，而已签发的票仍绑在旧公钥上，
-        // isInferenceTokenExpired 会一直为真 —— 推理面永久 403，且下次注册还要再换一把新钥。
-        record = restoreInferenceKey(key, record, { now })
-        const code = String(error?.code ?? error?.body?.error?.code ?? "")
-        const binding = error?.status === 409 || /desktop_installation_conflict/.test(code)
-        if (binding) {
-          record = saveInstallation(key, {
-            ...record,
-            registrationUnavailableAt: now(),
-            registrationUnavailableStatus: 409,
-            registrationUnavailableCode: "device_binding_conflict",
-            registrationUnavailableMessage: String(error?.message ?? "").slice(0, 300),
-            installationIdMasked: maskInstallationId(record.installationId),
-          })
-          throw deviceBindingConflict({
-            installationIdMasked: maskInstallationId(record.installationId),
-            detail: String(error?.message ?? ""),
-          })
-        }
-        throw error
-      }
-    }
-
-    if (!record.inferenceToken || force || isInferenceTokenExpired(record, { now })) {
-      const { token, serverTime } = await requestInferenceToken({ auth, account: key, fetchImpl, now })
-      record = saveInstallation(key, {
-        ...record,
-        inferenceToken: token,
-        inferenceTokenAt: now(),
-        inferenceTokenServerTime: serverTime ?? "",
-      })
-    }
-
-    return record
-  })()
-
-  inflight.set(key, task)
-  try {
-    return await task
-  } finally {
-    inflight.delete(key)
-  }
+  return withAccountLock(key, () =>
+    ensureInstallationReadyUnlocked({ key, auth, fetchImpl, now, force, signal }),
+  )
 }
 
-export async function refreshInferenceToken({ account, auth, fetchImpl, now = Date.now } = {}) {
+async function ensureInstallationReadyUnlocked({ key, auth, fetchImpl, now, force, signal }) {
+  let { record } = ensureInstallation({ account: key, now })
+  if (!force && isInstallationReady(record)) return record
+  const needsRegistration = () => force || !record.registeredAt
+
+  if (!force && !record.registeredAt) {
+    const adopted = adoptInstallationByScope(key, accountScopeOf(auth, record))
+    if (adopted) {
+      record = adopted
+      if (isInstallationReady(record)) return record
+    }
+  }
+
+  if (needsRegistration() && !force && !isRegistrationAllowed()) {
+    throw new ApiError(
+      "推理面未接通：设备注册被 `PHANTHY_ALLOW_DEVICE_REGISTER=0` 显式关闭了。" +
+        "去掉这个环境变量（或设成 1）后重新发一次请求。" +
+        "数据面（模型目录 / 额度 / 签到只读）不受影响。",
+      { status: 501, code: "not_implemented" },
+    )
+  }
+
+  if (!record.accountScope) {
+    const profile = await fetchProfile(auth, { fetchImpl, signal })
+    const scope = accountScopeFromProfile(profile)
+    record = saveIfKeyStable(key, { ...record, accountScope: scope }, "账号档案读取")
+  }
+
+  if (!force && !record.registeredAt) {
+    const adopted = adoptInstallationByScope(key, record.accountScope)
+    if (adopted) {
+      record = adopted
+      if (isInstallationReady(record)) return record
+    }
+  }
+
+  if (needsRegistration() && !force && isRegistrationBlocked(record, now)) {
+    throw deviceBindingConflict({
+      installationIdMasked: maskInstallationId(record.installationId),
+      detail: String(record.registrationUnavailableMessage ?? ""),
+    })
+  }
+
+  if (force || !record.registeredAt) {
+    record = renewInferenceKey(key, record, { now })
+    try {
+      assertInferencePublicKeyStable(key, record.inferencePublicKey, "设备注册")
+      const out = await registerDevice({
+        auth,
+        record,
+        policy: IDENTITY_POLICY,
+        sessionKeyPublicKey: record.inferencePublicKey,
+        accountScope: record.accountScope,
+        fetchImpl,
+        now,
+        signal,
+      })
+      record = saveIfKeyStable(key, { ...record, registeredAt: now(), registrationStatus: out?.response?.status ?? 200 }, "设备注册")
+    } catch (error) {
+      // 注册失败就把 inference 钥换回旧的一对（renewInferenceKey 留在 previous* 槽里）：
+      // 否则盘上留着一把服务端从未登记的新公钥，而已签发的票仍绑在旧公钥上，
+      // isInferenceTokenExpired 会一直为真 —— 推理面永久 403，且下次注册还要再换一把新钥。
+      record = restoreInferenceKey(key, record, { now })
+      const code = String(error?.code ?? error?.body?.error?.code ?? "")
+      const binding = error?.status === 409 || /desktop_installation_conflict/.test(code)
+      if (binding) {
+        record = saveIfKeyStable(key, {
+          ...record,
+          registrationUnavailableAt: now(),
+          registrationUnavailableStatus: 409,
+          registrationUnavailableCode: "device_binding_conflict",
+          registrationUnavailableMessage: String(error?.message ?? "").slice(0, 300),
+          installationIdMasked: maskInstallationId(record.installationId),
+        }, "注册失败熔断")
+        throw deviceBindingConflict({
+          installationIdMasked: maskInstallationId(record.installationId),
+          detail: String(error?.message ?? ""),
+        })
+      }
+      throw error
+    }
+  }
+
+  if (!record.inferenceToken || force || isInferenceTokenExpired(record, { now })) {
+    assertInferencePublicKeyStable(key, record.inferencePublicKey, "推理令牌签发")
+    const { token, serverTime, clockSkewMs } = await requestInferenceToken({
+      auth,
+      account: key,
+      record,
+      fetchImpl,
+      now,
+      signal,
+      clockSkewMs: Number(record?.clockSkewMs) || 0,
+    })
+    record = saveIfKeyStable(key, {
+      ...record,
+      inferenceToken: token,
+      inferenceTokenAt: now(),
+      inferenceTokenServerTime: serverTime ?? "",
+      clockSkewMs: Number.isFinite(Number(clockSkewMs))
+        ? Number(clockSkewMs)
+        : Number(record?.clockSkewMs) || 0,
+    }, "推理令牌签发")
+  }
+
+  return record
+}
+
+export async function refreshInferenceToken({
+  account,
+  auth,
+  fetchImpl,
+  now = Date.now,
+  signal,
+} = {}) {
   if (typeof account !== "string" || account.trim() === "") {
     throw new ApiError("缺少账号指纹，无法换推理令牌", { status: 400, code: "invalid_request" })
   }
   const key = String(account)
+  return withAccountLock(key, () => refreshInferenceTokenUnlocked({ key, auth, fetchImpl, now, signal }))
+}
+
+async function refreshInferenceTokenUnlocked({ key, auth, fetchImpl, now, signal }) {
   const { record } = ensureInstallation({ account: key, now })
-  const { token, serverTime } = await requestInferenceToken({ auth, account: key, fetchImpl, now })
-  return saveInstallation(key, {
+  assertInferencePublicKeyStable(key, record.inferencePublicKey, "推理令牌刷新")
+  const { token, serverTime, clockSkewMs } = await requestInferenceToken({
+    auth,
+    account: key,
+    record,
+    fetchImpl,
+    now,
+    signal,
+    clockSkewMs: Number(record?.clockSkewMs) || 0,
+  })
+  return saveIfKeyStable(key, {
     ...record,
     inferenceToken: token,
     inferenceTokenAt: now(),
     inferenceTokenServerTime: serverTime ?? "",
-  })
-}
-
-function accountScopeFromProfileLazy(profile) {
-  const scope = profile?.account?.uuid
-  if (typeof scope !== "string" || scope.trim() === "") {
-    throw new ApiError(
-      "账号档案里没有 account.uuid：installationId 只能由它派生，不能用 JWT sub / 邮箱代替",
-      { status: 502, code: "internal_error", body: profile },
-    )
-  }
-  return scope
+    clockSkewMs: Number.isFinite(Number(clockSkewMs))
+      ? Number(clockSkewMs)
+      : Number(record?.clockSkewMs) || 0,
+  }, "推理令牌刷新")
 }
 
 export function _resetInflight() {
   inflight.clear()
 }
-
-export { DeviceContractPending }

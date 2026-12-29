@@ -34,6 +34,33 @@ const RULES = [
 const MAIL_OK = /@(?:users\.noreply\.github\.com|example\.(?:com|org)|localhost)$|^git@github\.com$|^(?:user|someone|test|you|name|me|foo|bar|a|b|1|2|x|y|abc|demo)@/i;
 const IP_OK = /^(?:127\.|0\.0\.0\.0|10\.0\.0\.1|192\.0\.2\.)/;
 
+// 超长 base64 图标：按「文件 + 键名」白名单只屏蔽 data URI 的 base64 载荷，其余内容照常扫。
+const ICON_BASE64_WHITELIST = new Map([
+  ["package.json", /"(?:icon|magpie\.icon)"\s*:\s*"/],
+  ["src/context.mjs", /\bICON\s*=\s*"/],
+]);
+const BASE64_DATA_URI = /(data:image\/[a-zA-Z0-9.+-]+;base64,)[A-Za-z0-9+/=]+/g;
+
+const WINDOW = 4000;
+const OVERLAP = 80;
+const STEP = WINDOW - OVERLAP;
+
+function shieldIconBase64(rel, line) {
+  const keyRe = ICON_BASE64_WHITELIST.get(rel);
+  if (!keyRe || !keyRe.test(line)) return line;
+  return line.replace(BASE64_DATA_URI, "$1<base64>");
+}
+
+function windowsOf(line) {
+  if (line.length <= WINDOW) return [[line, 0]];
+  const out = [];
+  for (let start = 0; start < line.length; start += STEP) {
+    out.push([line.slice(start, start + WINDOW), start]);
+    if (start + WINDOW >= line.length) break;
+  }
+  return out;
+}
+
 const TEXT = /\.(md|mjs|js|cjs|ts|tsx|json|jsonc|yml|yaml|ps1|sh|txt|html|css|toml)$/i;
 const SKIP_DIR = /(^|\/)(node_modules|\.git|dist|build)\//;
 
@@ -70,22 +97,29 @@ for (const rel of files) {
   const lines = src.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (line.length > 4000) continue;
-    for (const [name, re] of RULES) {
-      re.lastIndex = 0;
-      let m;
-      while ((m = re.exec(line))) {
-        const hit = m[1] ?? m[0];
-        if (name === "手机号（未打码）" && ALLOW.includes(hit)) continue;
-        if (name === "邮箱（非占位）" && (MAIL_OK.test(hit) || ALLOW.includes(hit))) continue;
-        if (name === "内网 IP" && IP_OK.test(hit)) continue;
-        if (name === "本机用户目录") {
-          const seg = (hit.split(/Users[\\/]{1,2}/)[1] ?? "").split(/[\\/]/)[0];
-          if (/^(?:<|\$|%|x|u|user|username|you|me|someone|placeholder)/i.test(seg)) continue;
+    const clean = shieldIconBase64(rel, line);
+    const seen = new Set();
+    for (const [chunk, offset] of windowsOf(clean)) {
+      for (const [name, re] of RULES) {
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(chunk))) {
+          const globalIdx = offset + m.index;
+          const dedupe = `${name}:${globalIdx}:${m[0]}`;
+          if (seen.has(dedupe)) continue;
+          seen.add(dedupe);
+          const hit = m[1] ?? m[0];
+          if (name === "手机号（未打码）" && ALLOW.includes(hit)) continue;
+          if (name === "邮箱（非占位）" && (MAIL_OK.test(hit) || ALLOW.includes(hit))) continue;
+          if (name === "内网 IP" && IP_OK.test(hit)) continue;
+          if (name === "本机用户目录") {
+            const seg = (hit.split(/Users[\\/]{1,2}/)[1] ?? "").split(/[\\/]/)[0];
+            if (/^(?:<|\$|%|x|u|user|username|you|me|someone|placeholder)/i.test(seg)) continue;
+          }
+          if (name === "GitHub token" && /abcdefgh|123456|example/i.test(hit)) continue;
+          console.log(`${rel}:${i + 1}  [${name}]  ${hit.length > 48 ? hit.slice(0, 44) + "…" : hit}`);
+          hits++;
         }
-        if (name === "GitHub token" && /abcdefgh|123456|example/i.test(hit)) continue;
-        console.log(`${rel}:${i + 1}  [${name}]  ${hit.length > 48 ? hit.slice(0, 44) + "…" : hit}`);
-        hits++;
       }
     }
   }

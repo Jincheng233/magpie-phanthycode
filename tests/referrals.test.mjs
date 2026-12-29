@@ -227,7 +227,7 @@ test("设备注册曾 409（熔断期内）→ 零请求，分类为 conflict", 
   assert.equal(calls.length, 0, "熔断期内一条请求都不发（不 force 注册设备）")
 })
 
-test("成功：POST body 是 {}、幂等键 referral-code:<id>:<ms>、v1 canonical 可验签", async () => {
+test("成功：POST body 是 {}、幂等键 referral-code:<id>、v1 canonical 可验签", async () => {
   const record = recordFor()
   const { calls, fetchImpl } = recorder({
     [REFERRAL_ME_PATH]: { body: ME_OK },
@@ -252,13 +252,13 @@ test("成功：POST body 是 {}、幂等键 referral-code:<id>:<ms>、v1 canonic
   assert.equal(post.init.body, "{}", "body 必须是字面量 {}（参与 canonical 的 sha256）")
   assert.equal(post.init.redirect, "manual")
   assert.equal(post.init.headers.authorization, "Bearer access-test")
-  assert.equal(post.init.headers["user-agent"], OFFICIAL_UA)
-  assert.equal(post.init.headers["x-phanthy-client-source"], "desktop")
+  assert.equal(post.init.headers["user-agent"], undefined, "签名活动桥只发官方 8 头，不注入数据面 UA")
+  assert.equal(post.init.headers["x-phanthy-client-source"], undefined, "签名活动桥不注入数据面来源头")
   assert.equal(post.init.headers["x-desktop-installation-id"], record.installationId)
 
   const key = post.init.headers["idempotency-key"]
-  assert.equal(key, `referral-code:${record.installationId}:${NOW}`)
-  assert.equal(key, referralCodeIdempotencyKey(record.installationId, NOW))
+  assert.equal(key, `referral-code:${record.installationId}`, "官方幂等键固定为 referral-code:<installationId>，不带时间戳")
+  assert.equal(key, referralCodeIdempotencyKey(record.installationId))
 
   const timestamp = post.init.headers["x-desktop-timestamp"]
   const nonce = post.init.headers["x-desktop-nonce"]
@@ -279,7 +279,8 @@ test("成功：POST body 是 {}、幂等键 referral-code:<id>:<ms>、v1 canonic
     true,
     "签名必须能被 identity 公钥验过",
   )
-  const otherKey = referralCodeIdempotencyKey(record.installationId, NOW + 1)
+  // 已废止的带时间戳形状必须验不过：签名绑定 canonical 第 7 段，换 key 即签名失效。
+  const otherKey = `${key}:${NOW}`
   assert.equal(
     verifyCanonical(
       publicKey,
@@ -297,14 +298,15 @@ test("成功：POST body 是 {}、幂等键 referral-code:<id>:<ms>、v1 canonic
   )
 })
 
-test("referralCodeIdempotencyKey：形状固定，非法输入直接抛（不猜）", () => {
+test("referralCodeIdempotencyKey：形状固定为 referral-code:<installationId>，非法输入直接抛（不猜）", () => {
   assert.equal(REFERRAL_CODE_PREFIX, "referral-code")
-  assert.equal(referralCodeIdempotencyKey("di_abc", NOW), `referral-code:di_abc:${NOW}`)
-  assert.equal(referralCodeIdempotencyKey(" di_abc ", () => NOW), `referral-code:di_abc:${NOW}`)
-  assert.throws(() => referralCodeIdempotencyKey("", NOW), TypeError)
-  assert.throws(() => referralCodeIdempotencyKey("   ", NOW), TypeError)
-  assert.throws(() => referralCodeIdempotencyKey("di_abc", () => Number.NaN), TypeError)
-  assert.throws(() => referralCodeIdempotencyKey("di_abc", "not-a-number"), TypeError)
+  assert.equal(referralCodeIdempotencyKey("di_abc"), "referral-code:di_abc")
+  assert.equal(referralCodeIdempotencyKey(" di_abc "), "referral-code:di_abc")
+  assert.equal(referralCodeIdempotencyKey("di_abc", NOW), "referral-code:di_abc", "旧调用方多传时间也不改变固定键")
+  assert.throws(() => referralCodeIdempotencyKey(""), TypeError)
+  assert.throws(() => referralCodeIdempotencyKey("   "), TypeError)
+  assert.throws(() => referralCodeIdempotencyKey(null), TypeError)
+  assert.throws(() => referralCodeIdempotencyKey(123), TypeError)
 })
 
 test("eligible_to_invite=false → ineligible，零 POST（只读一次 /me）", async () => {
@@ -634,7 +636,7 @@ test("readReferralCode / fetchReferralCode：只有顶层 code（codes[] 为空�
   assert.equal(res.inviteCode, "ABCD-EFGH-JK23")
 })
 
-test("fetchReferralCode：idempotencyAt 固定幂等键（重试复用同一把键），签名时间戳仍是当前时间", async () => {
+test("fetchReferralCode：幂等键固定不随重试/时间变化，签名时间戳仍是当前时间", async () => {
   const record = recordFor()
   const { calls, fetchImpl } = recorder({
     [REFERRAL_CODE_PATH]: { body: { schema_version: 1, codes: [slot(1, CODE_1)] } },
@@ -643,8 +645,9 @@ test("fetchReferralCode：idempotencyAt 固定幂等键（重试复用同一把�
   await fetchReferralCode(AUTH, { record, fetchImpl, now: NOW + 5_000, idempotencyAt: NOW, me: { eligible: true } })
 
   const [first, second] = calls.map((c) => new Headers(c.init.headers))
-  assert.equal(first.get("idempotency-key"), second.get("idempotency-key"), "同一窗口内重试必须复用同一把键")
-  assert.match(first.get("idempotency-key"), /^referral-code:di_[A-Za-z0-9_-]+:1700000123456$/)
+  assert.equal(first.get("idempotency-key"), second.get("idempotency-key"), "重试必须复用同一把固定键")
+  assert.equal(first.get("idempotency-key"), referralCodeIdempotencyKey(record.installationId))
+  assert.match(first.get("idempotency-key"), /^referral-code:di_[A-Za-z0-9_-]+$/)
   assert.notEqual(
     first.get("x-phanthy-proof-timestamp") ?? first.get("x-desktop-timestamp"),
     second.get("x-phanthy-proof-timestamp") ?? second.get("x-desktop-timestamp"),

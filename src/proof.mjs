@@ -186,6 +186,11 @@ export function randomRequestId() {
   return randomUUID()
 }
 
-export function timestampNow(now = Date.now) {
-  return String(now())
+/**
+ * 官方 2.56.3 `Iun()` 用 `now - clockSkewMs` 生成证明时间戳；
+ * 时钟偏移超容差时服务端会回 `clock_skew`，插件要按同一口径校正。
+ */
+export function timestampNow(now = Date.now, clockSkewMs = 0) {
+  const skew = Number.isFinite(Number(clockSkewMs)) ? Number(clockSkewMs) : 0
+  return String(Math.trunc(Number(now()) - skew))
 }

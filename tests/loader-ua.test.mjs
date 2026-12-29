@@ -1,13 +1,9 @@
-import test, { after, beforeEach } from "node:test"
+import test, { beforeEach } from "node:test"
 import assert from "node:assert/strict"
-import { BASE_CLIENT_VERSION, dataUserAgent } from "../src/client-version.mjs"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { BASE_CLIENT_VERSION } from "../src/client-version.mjs"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-loader-ua-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
+const home = useTempHome("pw-loader-ua-")
 
 const { PhanthyCodeAuthPlugin } = await import("../index.mjs")
 const { OFFICIAL_INFERENCE_UA } = await import("../src/http.mjs")
@@ -17,7 +13,6 @@ const { generateEd25519KeyPair, importPublicKey, inferenceCanonical, verifyCanon
 const { installationIdFromPublicKey } = await import("../src/installation-id.mjs")
 const { fakeInferenceToken } = await import("./helpers/inference-token.mjs")
 
-after(() => rmSync(home, { recursive: true, force: true }))
 beforeEach(() => _resetInflight())
 
 const AUTH = { type: "oauth", access: "access-test", uid: "acct-ua" }
@@ -88,15 +83,16 @@ test("宿主注入的 user-agent 不会透传给上游：上游只看到官方�
   assert.equal(sent["x-app"], "cli")
   assert.equal(sent["x-phanthy-client-source"], "desktop")
   assert.equal(sent["x-phanthy-client-version"], BASE_CLIENT_VERSION)
-  const device = JSON.parse(Buffer.from(sent["x-phanthy-cli-device"], "base64url").toString("utf8"))
-  assert.equal(device.version, 1)
-  assert.equal(device.cliVersion, BASE_CLIENT_VERSION)
-  assert.equal(typeof device.platform, "string")
-  assert.equal(typeof device.arch, "string")
-  assert.equal(typeof device.osRelease, "string")
-  assert.ok(Array.isArray(device.ipCandidates))
-  assert.equal(sent["x-request-id"], "req-from-host")
-  assert.equal(sent["x-claude-code-session-id"], "sess-host")
+  assert.equal(sent["x-phanthy-cli-device"], undefined, "A 路推理面按官方口径不发设备头")
+  assert.equal(sent["anthropic-dangerous-direct-browser-access"], "true")
+  assert.equal(sent["x-stainless-timeout"], "600")
+  assert.equal(sent["x-request-id"], undefined, "只认 x-phanthy-request，不转发宿主 x-request-id")
+  assert.match(
+    sent["x-claude-code-session-id"],
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    "宿主 x-claude-code-session-id 按 6.2 丢弃，由插件补进程级 UUID",
+  )
+  assert.equal(sent["x-phanthy-session"], sent["x-claude-code-session-id"])
   for (const key of [
     "x-phanthy-desktop-session",
     "x-phanthy-proof-timestamp",
@@ -108,7 +104,7 @@ test("宿主注入的 user-agent 不会透传给上游：上游只看到官方�
   assert.equal(sent["x-phanthy-desktop-session"], readInstallation("acct-ua").inferenceToken)
 })
 
-test("x-phanthy-session 摊成会话三件套：session-id 覆盖、expert/skill 删掉", async () => {
+test("x-phanthy-session 摊成会话三件套：UUID 口径、expert/skill 删掉、x-phanthy-request 才转 x-request-id", async () => {
   const { calls, fetchImpl } = recorder(okResponse())
   const loader = await loaderWith(fetchImpl, "acct-session")
 
@@ -120,16 +116,22 @@ test("x-phanthy-session 摊成会话三件套：session-id 覆盖、expert/skill
       "x-phanthy-expert-id": "expert-should-be-dropped",
       "x-phanthy-skill-names": "a,b",
       "x-request-id": "req-1",
+      "x-phanthy-request": "req-official",
     },
   })
 
   const sent = calls[0].init.headers
-  assert.equal(sent["x-claude-code-session-id"], "sess-from-client")
+  assert.match(
+    sent["x-claude-code-session-id"],
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    "官方 Y1() 每会话 UUID；宿主非 UUID 会话串不透传（报告 6.1 #5）",
+  )
+  assert.equal(sent["x-request-id"], "req-official")
   assert.equal(sent["x-phanthy-expert-id"], undefined, "expert 由桥按会话元数据重填，插件拿不到就空")
   assert.equal(sent["x-phanthy-skill-names"], undefined)
 })
 
-test("x-phanthycode-session（provider id 形式）同样摊成 x-claude-code-session-id，且不把插件头透传", async () => {
+test("x-phanthycode-session（provider id 形式）归一成进程 UUID，且不把插件头透传", async () => {
   const { calls, fetchImpl } = recorder(okResponse())
   const loader = await loaderWith(fetchImpl, "acct-session-code")
 
@@ -140,7 +142,10 @@ test("x-phanthycode-session（provider id 形式）同样摊成 x-claude-code-se
   })
 
   const sent = calls[0].init.headers
-  assert.equal(sent["x-claude-code-session-id"], "sess-code")
+  assert.match(
+    sent["x-claude-code-session-id"],
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+  )
   assert.equal(sent["x-phanthycode-session"], undefined, "插件自己的 session 头不能透传给上游")
 })
 

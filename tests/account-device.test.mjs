@@ -1,14 +1,13 @@
-import test, { after, beforeEach } from "node:test"
+import test, { beforeEach } from "node:test"
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
-const home = mkdtempSync(join(tmpdir(), "pw-account-device-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
-delete process.env.PHANTHY_ALLOW_DEVICE_REGISTER
-delete process.env.PHANTHY_ALLOW_LOCAL_IMPORT
+import { useTempHome } from "./helpers/home.mjs"
+
+const home = useTempHome("pw-account-device-", {
+  unset: ["PHANTHY_ALLOW_DEVICE_REGISTER", "PHANTHY_ALLOW_LOCAL_IMPORT"],
+})
 
 const { PhanthyCodeAuthPlugin } = await import("../index.mjs")
 const { fingerprint, uidOf } = await import("../src/credential.mjs")
@@ -27,8 +26,7 @@ const { PROFILE_PATH, ACTIVITY_SUMMARY_PATH } = await import("../src/phanthy-api
 const { REGISTER_PATH } = await import("../src/registration.mjs")
 const { TOKEN_PATH } = await import("../src/oauth.mjs")
 const { DAILY_CLAIM_PATH, REWARDS_PATH } = await import("../src/activity.mjs")
-
-after(() => rmSync(home, { recursive: true, force: true }))
+const { PRODUCT_EVENTS_PATH } = await import("../src/product-events.mjs")
 
 beforeEach(() => {
   _resetInflight()
@@ -360,11 +358,20 @@ test("oauth 登录也把稳定身份写进 metadata（卡片名 + 稳定 uid）"
   assert.ok(device?.installationId, "oauth 登录后本机也该有设备身份")
   assert.equal(device.installationId, installationIdFromPublicKey(device.publicKey))
   assert.equal(device.registeredAt, 0, "登录不强制云端注册")
-  assert.deepEqual(paths(), [TOKEN_PATH, PROFILE_PATH], "oauth 登录只允许换票 + profile")
+  // 报告 6.2：登录成功补 login_succeeded 产品事件（fail-silent、不阻塞主流程）
+  assert.deepEqual(paths(), [TOKEN_PATH, PROFILE_PATH, PRODUCT_EVENTS_PATH], "oauth 登录只允许换票 + profile + 登录成功埋点")
 })
 
 test("oauth 隔离浏览器启动失败：退回默认浏览器（不阻断登录），并如实标记 opened:false", async () => {
-  const { paths, fetchImpl } = recorder({})
+  let tokenCalls = 0
+  const { paths, fetchImpl } = recorder({
+    [TOKEN_PATH]: () =>
+      ++tokenCalls === 1
+        ? { body: { error: "invalid_grant" }, status: 400 }
+        : { body: { access_token: "access-oauth-fallback", refresh_token: "refresh-oauth-fallback", expires_in: 1800 } },
+    [PROFILE_PATH]: { body: { account: { uuid: SCOPE_A, display_name: "张三" } } },
+    [PRODUCT_EVENTS_PATH]: { body: {} },
+  })
   const plugin = await PhanthyCodeAuthPlugin({}, {
     fetch: fetchImpl,
     isolatedLogin: async () => ({ ok: false, error: "spawn ENOENT" }),
@@ -380,6 +387,12 @@ test("oauth 隔离浏览器启动失败：退回默认浏览器（不阻断登�
 
   const result = await flow.callback("bad-code")
   assert.equal(result.type, "failed")
+  assert.equal(tokenCalls, 1)
+
+  // 官方 @100064329：换票失败保留 loopback 与 state，重贴 code#state 后成功后才收尾关闭
+  const retried = await flow.callback("oauth-code")
+  assert.equal(retried.type, "success", `重贴应成功：${retried.error ?? ""}`)
+  assert.equal(tokenCalls, 2)
 })
 
 test("refresh：profile 补名字时不得冲掉 metadata.userId / accountScope", async () => {

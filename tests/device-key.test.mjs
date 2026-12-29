@@ -1,12 +1,10 @@
-import test, { after } from "node:test"
+import test from "node:test"
 import assert from "node:assert/strict"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-device-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
+const home = useTempHome("pw-device-")
 
 const {
   adoptInstallationByScope,
@@ -26,10 +24,6 @@ const {
   saveInstallation,
 } = await import("../src/device-key.mjs")
 const { installationIdFromPublicKey } = await import("../src/installation-id.mjs")
-
-after(() => {
-  rmSync(home, { recursive: true, force: true })
-})
 
 test("新建安装记录：三把 ed25519 密钥互不相同，id 由 identity 公钥派生", () => {
   const record = createInstallation({ account: "acct-test-1", now: () => 1_700_000_000_000 })

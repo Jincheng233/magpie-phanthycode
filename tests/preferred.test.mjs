@@ -1,12 +1,15 @@
-import { test } from "node:test"
+import test, { after } from "node:test"
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const sandbox = mkdtempSync(join(tmpdir(), "scaffold-preferred-"))
-process.env.HOME = sandbox
-process.env.USERPROFILE = sandbox
+const sandbox = useTempHome("scaffold-preferred-")
+const configDirs = []
+after(() => {
+  for (const dir of configDirs) rmSync(dir, { recursive: true, force: true })
+})
 
 const { PREFERRED_REASONS, pickPreferredRow, uidFromAuthEntry, readPreferredUid } =
   await import("../src/preferred.mjs")
@@ -47,7 +50,9 @@ function authEntry(overrides = {}) {
 }
 
 function tempConfigDir() {
-  return mkdtempSync(join(tmpdir(), "preferred-cfg-"))
+  const dir = mkdtempSync(join(tmpdir(), "preferred-cfg-"))
+  configDirs.push(dir)
+  return dir
 }
 
 function writeConfig(dir, { logins, auth } = {}) {

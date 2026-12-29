@@ -11,6 +11,10 @@
 > `X-Stainless-*` 头与会话头、`x-request-id` 只在入站带 `x-phanthy-request` 时才设
 > （见 §二之四，1.0.6 落地）。** 凡本文件与代码冲突，以本文件列出的
 > 二进制证据为准，并同步修代码。
+> 2026-12-29 终态口径：403 换票 4 次 / 20s 冷却 / 45s 预算 + 401 桥内刷新单飞一次、
+> `clockSkewMs` 校正、双 persona 隔离（A `claude-cli/2.1.92` / B `phanthy-codeo/0.2.23`）、
+> 端点头集拆分（catalog 2 / signed 8 / data 5）、产品事件 4 类、终局账号级熔断 24h，
+> 并由 `scripts/check.mjs` 的「防封接线与常量差分」门禁静态把关（见 §十八之二）。
 
 ---
 
@@ -101,12 +105,17 @@ OS 为空、版本还是 2.48.0」的异常组合，风控会把账号记账（2
 ⚠ 设备指纹只含平台 / 架构 / 系统版本 / 本机 IPv4 候选，**不含任何对话内容**；
 与官方客户端采集的字段完全一致。
 
+**2026-12-29 修正**：推理面（A 路）**不发** `x-phanthy-cli-device`；该头只出现在
+auto-router 候选探测（6 字段，`cliVersion: "2.1.92"`，不过滤 IP）与 codeo B 路
+（12 字段，`officialCodeoDeviceHeader()`，`cliVersion: "0.2.23"`），两条路径互斥。
+`MAX_IP_CANDIDATES = 256`（官方 `Or4()` 上限），不再截断为 4。
+
 ### 二之四 · 官方 SDK 头、会话头与 `x-request-id`（2.56.3 实测，插件 1.0.6 落地）
 
 2026-12-28 把 2.56.3 安装包解开（`7z` 解 NSIS → `claude-sidecar.exe` 122 MB 明文 JS），
 在 CLI 出站头构造 `TP()` 与转发核心 `Cnr()` 两处拿到以下真值。**1.0.5 有几条结论是反的**：
 
-**① 官方 CLI 用的就是 `@anthropic-ai/sdk`，每次请求带 7 个 `X-Stainless-*` 头**
+**① 官方 CLI 用的就是 `@anthropic-ai/sdk`，每次请求带 8 个 `X-Stainless-*` 头**
 
 ```js
 qU = "0.80.0"                       // SDK 版本
@@ -118,11 +127,12 @@ qU = "0.80.0"                       // SDK 版本
   "X-Stainless-Arch": KK_(process.arch),        // x64 → "x64"
   "X-Stainless-Runtime": "node",
   "X-Stainless-Runtime-Version": process.version,   // 带 v 前缀，不是 process.versions.node
-  "X-Stainless-Retry-Count": String(重试次数),      // 无条件发
+   "X-Stainless-Retry-Count": String(重试次数),      // 无条件发
+   "X-Stainless-Timeout": "600",                    // 官方默认 10 分钟超时
 }
 ```
 
-`X-Stainless-Timeout` 只在显式传了 client timeout 时才带。sidecar 转发只删那 9 个头，
+sidecar 转发只删那 9 个头，
 **不删** `X-Stainless-*` → 它们原样进云端。1.0.5 按「官方是 Bun 编译的 CLI 不发 SDK 头」把
 整个前缀丢了，等于每条请求少 7 个官方每次都发的头。1.0.6 改为：宿主带来的那份丢掉
 （magpie 用 `@ai-sdk/anthropic`，SDK 版本不同），自己按真值发（`officialSdkHeaders()`）。
@@ -132,7 +142,9 @@ qU = "0.80.0"                       // SDK 版本
 内嵌 **Bun v1.3.14**，二进制里 6 处 `"v24.3.0"` 常量，即官方实际发的是 `v24.3.0`。
 magpie 插件宿主是 **Bun 1.5.0**（`process.version = v26.12.1`），1.0.6 直接透传宿主版本，
 每条推理请求都带一个官方客户端不可能发出的 `x-stainless-runtime-version: v26.12.1`。
-1.0.7 钉住 `OFFICIAL_SDK_RUNTIME_VERSION = "v24.3.0"`（与客户端版本基线同源，官方换 Bun 时同步更新）。
+1.0.7 钉住 `OFFICIAL_SDK_RUNTIME_VERSION = "v24.3.0"`；2026-12-29 起 SDK `0.80.0` /
+Runtime `v24.3.0` / CLI `2.1.92` / codeo `0.2.23` 四项统一由 `resolveSdkConstants()`
+从本机官方 sidecar 自解析，并有 `BASE_*` 基线回落（`scripts/contract-diff.mjs` 核对四项）。
 
 **② 会话头：官方每条请求都有**
 
@@ -175,6 +187,26 @@ const o = f.get("x-phanthy-request")?.trim(); if (o) f.set("x-request-id", o);
 - 数据面 `qrb()`：`Accept` + `Content-Type` + `User-Agent: phanthy-code-cli/${APP_VERSION}` +
   `x-phanthy-client-source: desktop` + `Authorization`（`tX4 = process.env.APP_VERSION || "2.1.0"`）；
   auto-router 候选探测另带 `x-phanthy-cli-device` 与 `x-claude-code-session-id`。
+
+**⑥ 双 persona 与端点头集隔离（2026-12-29 终态）**
+
+| 路线 | 触发 | UA | 证明 / SDK 头 | 设备头 |
+|---|---|---|---|---|
+| A `PERSONA_A = "sidecar"`（默认） | 默认 | `claude-cli/2.1.92 (external, cli)` | 12 段 proof + 8 个 `X-Stainless-*` + `anthropic-dangerous-direct-browser-access: true` | 推理面不发 |
+| B `PERSONA_B = "codeo"` | `PHANTHY_PERSONA=codeo` | `phanthy-codeo/0.2.23`（`OFFICIAL_CODEX_UA`） | 无 proof、无 Stainless | `officialCodeoDeviceHeader()` 12 字段 |
+
+`resolvePersona()` 决定路线，`assertNoPersonaMixing()` 在出站前拒绝把两组互斥头拼进同一请求；
+`codeoInferenceHeaders()` 绝不用数据面 `OFFICIAL_UA` 充当 codeo UA。
+
+端点头集按 `headersFor(auth, extra, { family })` 分发，**禁止统一叠 `baseHeaders()` 全家桶**：
+模型目录 `family: "catalog"` 仅 2 头、签名活动面 `family: "signed"` 8 头（不注入 `baseHeaders`）、
+普通数据面 `family: "data"` 5 头；注册改用 `TIMEOUT.activity`（12s）。
+会话头 `x-claude-code-session-id` / `x-phanthy-session` 统一用进程内 UUID `SESSION_ID`，
+不再截断宿主 `sessionID`。
+
+产品事件只上报可安全复刻的 4 类（`login_succeeded` / `app_daily_active` / `message_sent` /
+`api_request_failed`），fail-silent、不重试、不阻塞主流程；后台自发请求另设单账号出站预算
+（`backgroundBudget.allow` 至少覆盖 warmDevice / 活动行 / 邀请码采集）。
 
 ### 二之三 · 版本号从哪来（2.56.3 实测，插件 1.0.5 落地）
 
@@ -728,19 +760,44 @@ magpie 画额度条与智能路由都读 `usage().windows`：
 
 | 上游 | 动作 |
 |---|---|
-| 401 | 刷新 OAuth token 后重试一次（20 秒窗口） |
-| 403 `request_not_authorized` | 只换推理令牌（不重跑注册），按新票重签，最多 2 次 |
+| 401 | 桥内刷新 OAuth access（`oauth401Lock` 单飞 + `renewOAuthAccess`，内部复用 `refreshLock.run`），按新 bearer 重签 proof 后只重试一次；与 403 换票锁隔离 |
+| 403 `request_not_authorized` | 严格 `isRequestNotAuthorized()` 只认 `error.code === "request_not_authorized"`（不做正文模糊匹配）；最多 4 次、20s 冷却、45s 总预算，单飞换推理票后重签 canonical；透传 `retry-after` 与 `x-phanthy-lease-reason` |
 | 3xx | 转 502 `upstream_unavailable`；一律 `redirect: "manual"` |
 | 网络异常 / 超时 | 502 / 504 |
 
 超时：数据面 10 秒，对话面 120 秒（流式另算）。429 的 `Retry-After` 支持秒数与
 HTTP-date；缺省退避 5s → 20s → 20s，全部钳制在 1–60 秒。
 
+证明时间戳与桌面会话状态按 `clockSkewMsOf()` / `desktopSessionState()` 校正：
+`timestampNow(now, clockSkewMs)` 的第二个实参必须是服务端给出的偏移（钳制 ±5 分钟）。
+
 `402` 与 `403` 如实交给宿主，不改写成 401。正文命中
 `/model_not_allowed|not allowed for this plan/` 或 `402` 且 code 不是
 `insufficient_credits` 时，按「模型不在套餐内」处理，落 404 `model_not_found`，
 只搁置这个模型。`account_disabled` / `account_frozen` / `disabled_account` 落 403
 并保留账号（`X-Magpie-Sign-In: kept`），重登不会恢复。
+
+---
+
+### 十八之二 · 防封接线终态口径与静态门禁（2026-12-29）
+
+报告 §6 / §7 的防封能力已全部接线，`scripts/check.mjs` 用「防封接线与常量差分」15 项静态门禁把守，
+按实际调用 / 赋值扫描（先剥注释与静态 import 行，不用脆弱行号）：
+
+| 能力 | 终态口径 |
+|---|---|
+| 终局账号级熔断 | `isTerminalBan()` / `markHalt()` 识别封禁文案或 `disabled_account` / `account_frozen` 后落盘 24h（`ACCOUNT_HALT_MS`）；`assertNotHalted()` 在 loader.fetch / usage / checkin / refresh 全链路短路，保留登录态（`kept`），不换票、不切模型试探 |
+| 403 换票预算 | `INFERENCE_MAX_RETRIES = 4`、`INFERENCE_COOLDOWN_MS = 20_000`、`INFERENCE_RETRY_BUDGET_MS = 45_000`；旧 `MAX_INFERENCE_RETRIES = 2` 已删除；严格 `error.code === "request_not_authorized"`，透传 `retry-after` 与 `x-phanthy-lease-reason` |
+| 401 桥内刷新 | `oauth401Lock`（单飞）+ `renewOAuthAccess()`，只重签重试一次，并与 403 换票锁 `inferenceRenewLock` 隔离 |
+| 时钟偏移 | `clockSkewMsOf()` / `desktopSessionState()` 实际调用，`timestampNow()` 传 `clockSkewMs` |
+| 后台出站预算 | `backgroundBudget.allow()` 至少 2 处调用（warmDevice / 活动行 / 邀请码采集） |
+| persona 与头集 | `resolvePersona()` / `assertNoPersonaMixing()` 实际调用；B 路 UA `phanthy-codeo/0.2.23`，12 字段设备头；端点头集 catalog 2 / signed 8 / data 5；`MAX_IP_CANDIDATES = 256` |
+| 产品事件与会话 | 4 类产品事件全部接线；`chat.headers` 用进程内 `SESSION_ID` UUID，不截断宿主 sessionID |
+| SDK 常量差分 | `resolveSdkConstants()` 从本机 sidecar 自解析并有基线回落，`scripts/contract-diff.mjs` 核对 SDK 0.80.0 / Runtime v24.3.0 / CLI 2.1.92 / codeo 0.2.23 四项；全仓新增防封模块无死导入 |
+
+静态差分之外仍按 §七做活体对照：同账号官方桌面一次 vs 插件一次，抓包确认 401/403、
+`x-phanthy-cli-device` 与实际出口 IP；一旦出现封禁文案或 `disabled_account` / `account_frozen`，
+立即熔断、保留账号、停止所有探测。
 
 ---
 

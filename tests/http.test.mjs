@@ -34,25 +34,20 @@ test("CODES 提供稳定且不可变的错误码词表", () => {
   }, TypeError)
 })
 
-test("baseHeaders 用官方数据面 UA，并带当前客户端版本的来源/版本/设备指纹头", () => {
+test("baseHeaders 用官方数据面 UA，只带数据面 4 头（不带版本/设备指纹头）", () => {
   const headers = baseHeaders()
   assert.equal(headers["user-agent"], OFFICIAL_UA)
   assert.equal(OFFICIAL_UA, dataUserAgent(BASE_CLIENT_VERSION))
+  assert.equal(OFFICIAL_UA, dataUserAgent(OFFICIAL_APP_VERSION))
   assert.match(OFFICIAL_UA, /^phanthy-code-cli\/\d+\.\d+\.\d+$/)
   assert.ok(!OFFICIAL_UA.startsWith("magpie"))
   assert.equal(OFFICIAL_INFERENCE_UA, "claude-cli/2.1.92 (external, cli)")
   assert.equal(headers["x-app"], "cli")
   assert.equal(headers["x-phanthy-client-source"], "desktop")
-  assert.equal(headers["x-phanthy-client-version"], BASE_CLIENT_VERSION)
-  assert.equal(OFFICIAL_APP_VERSION, BASE_CLIENT_VERSION)
   assert.equal(headers.accept, "application/json")
-  const device = JSON.parse(Buffer.from(headers["x-phanthy-cli-device"], "base64url").toString("utf8"))
-  assert.equal(device.version, 1)
-  assert.equal(device.cliVersion, BASE_CLIENT_VERSION)
-  assert.equal(typeof device.platform, "string")
-  assert.equal(typeof device.arch, "string")
-  assert.equal(typeof device.osRelease, "string")
-  assert.ok(Array.isArray(device.ipCandidates))
+  assert.equal(headers["x-phanthy-client-version"], undefined)
+  assert.equal(headers["x-phanthy-cli-device"], undefined)
+  assert.equal(OFFICIAL_APP_VERSION, BASE_CLIENT_VERSION)
 
   const overridden = baseHeaders({ "user-agent": "vendor/1.2", accept: "text/event-stream", origin: "https://example.com" })
   assert.equal(overridden["user-agent"], "vendor/1.2")
@@ -61,7 +56,7 @@ test("baseHeaders 用官方数据面 UA，并带当前客户端版本的来源/�
   assert.equal(overridden["x-app"], "cli")
 })
 
-test("officialDeviceHeader 可注入固定平台，IPv4 候选与版本字段可解码", () => {
+test("officialDeviceHeader 可注入固定平台，IPv4 候选不滤 IP 且 cliVersion 固定 2.1.92", () => {
   const value = officialDeviceHeader({
     platform: "win32",
     arch: "x64",
@@ -73,7 +68,20 @@ test("officialDeviceHeader 可注入固定平台，IPv4 候选与版本字段可
   assert.equal(device.platform, "win32")
   assert.equal(device.arch, "x64")
   assert.equal(device.osRelease, "10.0.26300")
-  assert.equal(device.cliVersion, BASE_CLIENT_VERSION)
+  assert.equal(device.cliVersion, "2.1.92", "官方 auto-router 的 cliVersion 是 Claude CLI 版本")
+  assert.equal(device.version, 1)
+
+  const unfiltered = officialDeviceHeader({
+    interfaces: {
+      lo: [{ family: "IPv4", address: "127.0.0.1", internal: true }],
+      eth0: [{ family: "IPv4", address: "169.254.3.4" }, { family: "IPv4", address: "999.1.2.3" }],
+    },
+  })
+  assert.deepEqual(
+    JSON.parse(Buffer.from(unfiltered, "base64url").toString("utf8")).ipCandidates,
+    ["127.0.0.1", "169.254.3.4"],
+    "官方 Or4() 不过滤回环/APIPA，只排除非法 IPv4 字符串",
+  )
 })
 
 test("jsonResponse 返回 JSON，并允许覆盖 Content-Type", async () => {

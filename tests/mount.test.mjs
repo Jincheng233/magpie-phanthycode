@@ -1,13 +1,8 @@
-import test, { after } from "node:test"
+import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { useTempHome } from "./helpers/home.mjs"
 
-const home = mkdtempSync(join(tmpdir(), "pw-mount-"))
-process.env.USERPROFILE = home
-process.env.HOME = home
-delete process.env.PHANTHY_ALLOW_DEVICE_REGISTER
+const home = useTempHome("pw-mount-", { unset: ["PHANTHY_ALLOW_DEVICE_REGISTER"] })
 
 const entry = await import("../index.mjs")
 const { _internal, PhanthyCodeAuthPlugin } = entry
@@ -19,8 +14,6 @@ const { installationIdFromPublicKey } = await import("../src/installation-id.mjs
 const { USAGE_SUMMARY_PATH, WALLET_PATH } = await import("../src/phanthy-api.mjs")
 const { TOKEN_PATH } = await import("../src/oauth.mjs")
 const { REWARDS_PATH, DAILY_CLAIM_PATH } = await import("../src/activity.mjs")
-
-after(() => rmSync(home, { recursive: true, force: true }))
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
@@ -195,7 +188,11 @@ test("chat.headers 只给本 provider 的请求加头", async () => {
   const header = `x-${_internal.PROVIDER}-session`
   const mine = { headers: {} }
   await plugin["chat.headers"]({ model: { providerID: _internal.PROVIDER }, sessionID: "sess-1" }, mine)
-  assert.equal(mine.headers[header], "sess-1")
+  assert.match(
+    mine.headers[header],
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    "chat.headers 写进程内 UUID，不截断透传宿主 sessionID",
+  )
 
   const other = { headers: {} }
   await plugin["chat.headers"]({ model: { providerID: "other" }, sessionID: "sess-1" }, other)
