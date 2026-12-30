@@ -60,6 +60,7 @@ import {
 } from "./src/http.mjs"
 import {
   DEFAULT_MAX_CALLS,
+  createGlobalRateLimiter,
   createOutboundBudget,
   DEFAULT_WINDOW_MS,
 } from "./src/outbound-budget.mjs"
@@ -274,6 +275,14 @@ const INFERENCE_RETRY_BUDGET_MS = Number(process.env.PHANTHY_INFERENCE_RETRY_BUD
   : 45_000
 
 /**
+ * 推理面暂时性错误（429 / 5xx）的桥内退避：最多 2 次、尊重 Retry-After、30s 预算。
+ * 数据面 GET 已有 Retry-After≤8s 的有界重试，推理面补上，避免瞬时限流直接交回宿主、
+ * 由宿主立即重试形成外层重试风暴。克制：不换票、不重签链、最多 2 次。
+ */
+const INFERENCE_TRANSIENT_MAX_RETRIES = 2
+const INFERENCE_TRANSIENT_BUDGET_MS = 30_000
+
+/**
  * 推理首字节（响应头）超时，必须与官方 `x-stainless-timeout: 600` 口径一致（10 分钟）。
  * api.mjs 的 `TIMEOUT.stream`（300s）是通用流超时，与推理面声明的 600s 不一致：
  * 若本插件按 300s 掐断而请求头声明 600s，上游会看到一个「声明 10 分钟、3 分钟就放弃」
@@ -337,7 +346,14 @@ function resolveFetch(options = {}) {
 }
 
 export const PhanthyCodeAuthPlugin = async (_ctx = {}, _options = {}) => {
-  const fetchImpl = resolveFetch(_options)
+  // 全局出站限速兜底：所有出站（推理 / 换票 / 登录 / 后台）都先过进程级滑动窗口，
+  // 超限等待到窗口释放再放行，把跨账号风暴平滑成官方客户端不会有的密集脉冲。
+  const rawFetch = resolveFetch(_options)
+  const globalBudget = createGlobalRateLimiter()
+  const fetchImpl = async (url, init) => {
+    await globalBudget.wait(init?.signal)
+    return rawFetch(url, init)
+  }
   const openIsolatedLogin = typeof _options.isolatedLogin === "function" ? _options.isolatedLogin : launchIsolatedLogin
 
   // 同一 refresh_token 的并发续期合并成一次，成功后 60 秒内回放结果。
@@ -357,6 +373,13 @@ export const PhanthyCodeAuthPlugin = async (_ctx = {}, _options = {}) => {
 
   // 模型目录：按账号缓存 10 分钟、失败 30 秒、同 key 单飞；上游挂了退回上次快照。
   const catalogCache = createCatalogCache({ ttlMs: 10 * 60_000, failTtlMs: 30_000 })
+
+  // 登录 / 身份建立的 profile 短缓存：登录后短时间多次 identify 不重复打 /api/oauth/profile。
+  const profileCache = createUsageCache({ ttlMs: 60_000, failTtlMs: 5_000 })
+
+  // 登录身份建立（identify + 设备注册）按账号单飞 + 短回放：并发 / 短时间内重复登录
+  // 合并成一次身份建立，不重复打 profile + 注册 + 换票。键用 access 指纹（换 token 即换键）。
+  const identityEstablishLock = createRefreshLock({ replayMs: 2_000 })
 
   // 设备身份这次没准备成功的原因（按账号）；成功就清掉。
   const deviceFailures = new Map()
@@ -743,10 +766,8 @@ let referralFetchedFor = ""
                         fetchImpl,
                       })
 
-                      const who = await identify(token.access)
+                      const who = await establishIdentity(token.access)
 
-                      allocateLocalDevice(who.uid, who.accountScope)
-                      rememberAccountSeen(who)
                       recordLoginSuccess()
                       succeeded = true
                       // 终局熔断期内不再上报带 Bearer 的登录事件，也不把熔断异常伪装成登录失败。
@@ -819,10 +840,7 @@ let referralFetchedFor = ""
             }
             try {
               const imported = readImportedAccess()
-              const who = await identify(imported.access)
-
-              allocateLocalDevice(who.uid, who.accountScope)
-              rememberAccountSeen(who)
+              const who = await establishIdentity(imported.access)
 
               return {
                 type: "success",
@@ -859,10 +877,7 @@ let referralFetchedFor = ""
             const text = String(inputs?.[CREDENTIAL_INPUT_KEY] ?? "")
             try {
               const resolved = await resolvePastedCredential({ text, fetchImpl })
-              const who = await identify(resolved.access)
-
-              allocateLocalDevice(who.uid, who.accountScope)
-              rememberAccountSeen(who)
+              const who = await establishIdentity(resolved.access)
 
               const extra = {
                 accountId: who.accountId,
@@ -1270,6 +1285,57 @@ let referralFetchedFor = ""
               leaseReason = res.headers?.get?.("x-phanthy-lease-reason") ?? leaseReason
             }
 
+            // 推理面暂时性错误（429 / 5xx）：尊重 Retry-After，在预算内做有界桥内退避重试。
+            // 不换票、最多再退避 2 次；仍失败就交回宿主，避免瞬时限流被宿主立即重试放大成风暴。
+            const transientRetryStarted = Date.now()
+            for (
+              let transientAttempt = 0;
+              (res.status === 429 || res.status >= 500) && transientAttempt < INFERENCE_TRANSIENT_MAX_RETRIES;
+              transientAttempt += 1
+            ) {
+              if (callerSignal?.aborted) break
+              if (Date.now() - transientRetryStarted >= INFERENCE_TRANSIENT_BUDGET_MS) break
+              const delay = Math.min(
+                inferenceRetryDelay(transientAttempt, retryAfterSecondsOf(res)),
+                INFERENCE_TRANSIENT_BUDGET_MS - (Date.now() - transientRetryStarted),
+              )
+              try {
+                await sleep(delay, callerSignal)
+              } catch {
+                break
+              }
+              if (callerSignal?.aborted) break
+              assertNotHalted(account)
+              // 重签（不换票）：新 timestamp + nonce + signature，避免重放；persona B 无 proof。
+              if (needsProof) {
+                const retryTimestamp = timestampNow(Date.now, skew)
+                const retryNonce = randomNonce()
+                const retryCanonical = inferenceCanonical({
+                  method,
+                  pathname,
+                  timestamp: retryTimestamp,
+                  nonce: retryNonce,
+                  body,
+                  authorization: headers.authorization,
+                  inferenceToken: currentToken,
+                  requestId,
+                  sessionId,
+                  expertId,
+                  skillNames,
+                })
+                headers["x-phanthy-desktop-session"] = currentToken
+                headers["x-phanthy-proof-timestamp"] = retryTimestamp
+                headers["x-phanthy-proof-nonce"] = retryNonce
+                headers["x-phanthy-proof-signature"] = signCanonical(inferenceKeyOf(installation), retryCanonical)
+              }
+              retryCount += 1
+              if (persona !== PERSONA_B) headers["x-stainless-retry-count"] = String(retryCount)
+
+              await res.body?.cancel().catch(() => {})
+              res = await send()
+              leaseReason = res.headers?.get?.("x-phanthy-lease-reason") ?? leaseReason
+            }
+
             // 401 桥内刷新：官方 Cnr() 在 access token 过期时先刷 OAuth，再重签原请求一次。
             // 单飞 + 只重试一次，避免把 401 直接丢给宿主触发外层重试风暴。
             if (res.status === 401 && !callerSignal?.aborted && fresh?.refresh) {
@@ -1529,10 +1595,14 @@ let referralFetchedFor = ""
     let accountId = ""
     let accountScope = ""
     let uid = fingerprint(access)
+    const accessKey = uid
     // 登录三路（浏览器回调 / 本机导入 / 粘贴令牌）都带 Bearer 出站：终局熔断后不再试探。
     assertNotHalted(uid)
     try {
-      const profile = await fetchProfile({ access }, { fetchImpl })
+      // profile 短缓存（60s / 失败 5s / 单飞）：登录后短时间多次 identify 不重复打 /api/oauth/profile。
+      const profile = await profileCache.read(accessKey, () =>
+        fetchProfile({ access }, { fetchImpl }),
+      )
       accountScope = String(profile?.account?.uuid ?? "").trim()
       if (accountScope) uid = fingerprint(accountScope)
       const displayName = String(profile?.account?.display_name ?? profile?.account?.email ?? "").trim()
@@ -1555,6 +1625,21 @@ let referralFetchedFor = ""
     } catch {
       return null
     }
+  }
+
+  /**
+   * 登录身份建立：identify + 设备注册 + 记住账号，按 access 指纹单飞 + 2s 短回放。
+   * 登录三路（浏览器回调 / 本机导入 / 粘贴令牌）共用：并发或短时间内重复登录合并成一次
+   * 身份建立，不重复打 profile + 注册 + 换票。换新 token 时指纹变、键变，不会拿到旧结果。
+   */
+  async function establishIdentity(access) {
+    const key = fingerprint(access)
+    return identityEstablishLock.run(key, async () => {
+      const who = await identify(access)
+      if (who.uid && who.accountScope) allocateLocalDevice(who.uid, who.accountScope)
+      rememberAccountSeen(who)
+      return who
+    })
   }
 
   // ── 设备身份 ─────────────────────────────────────────────────────────────

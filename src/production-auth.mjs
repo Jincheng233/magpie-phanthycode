@@ -27,6 +27,11 @@ const inflight = new Map()
 
 export const REGISTRATION_COOLDOWN_MS = 24 * 60 * 60_000
 
+/** 注册失败（非绑定冲突）的退避：5s 起步、指数到 60s、最多 4 次，避免反复撞注册端点。 */
+export const REGISTRATION_BACKOFF_BASE_MS = 5_000
+export const REGISTRATION_BACKOFF_MAX_MS = 60_000
+export const REGISTRATION_BACKOFF_MAX_ATTEMPTS = 4
+
 export function maskInstallationId(installationId) {
   const text = String(installationId ?? "")
   return text ? `${text.slice(0, 8)}…` : "<none>"
@@ -54,6 +59,22 @@ export function isRegistrationAllowed(env = process.env) {
 export function isRegistrationBlocked(record, now = Date.now) {
   const at = Number(record?.registrationUnavailableAt)
   return Number.isFinite(at) && at > 0 && now() - at < REGISTRATION_COOLDOWN_MS
+}
+
+/** 注册失败退避是否仍在窗口内（网络错 / 429 / 5xx 的负缓存，与绑定冲突 409 的 24h 熔断分开）。 */
+export function isRegistrationBackoff(record, now = Date.now) {
+  const until = Number(record?.registrationBackoffUntil)
+  return Number.isFinite(until) && until > 0 && now() < until
+}
+
+export function registrationBackoffRemainingMs(record, now = Date.now) {
+  const until = Number(record?.registrationBackoffUntil)
+  return Number.isFinite(until) && until > now() ? until - now() : 0
+}
+
+function computeRegistrationBackoffMs(attempts) {
+  const n = Math.max(0, Math.min(REGISTRATION_BACKOFF_MAX_ATTEMPTS, attempts))
+  return Math.min(REGISTRATION_BACKOFF_MAX_MS, REGISTRATION_BACKOFF_BASE_MS * 2 ** n)
 }
 
 export function inferenceTokenPayload(token) {
@@ -240,6 +261,16 @@ async function ensureInstallationReadyUnlocked({ key, auth, fetchImpl, now, forc
     })
   }
 
+  // 注册失败退避：上一次注册因网络错 / 429 / 5xx 失败后，在退避窗口内不再重打注册端点，
+  // 避免反复撞注册形成风暴（绑定冲突 409 走上面的 24h 熔断，不在此列）。
+  if (needsRegistration() && !force && isRegistrationBackoff(record, now)) {
+    const waitMs = registrationBackoffRemainingMs(record, now)
+    throw new ApiError(
+      `设备注册刚失败，正在退避：请在约 ${Math.ceil(waitMs / 1000)} 秒后重试，避免反复撞注册端点。`,
+      { status: 429, code: CODES.rateLimited },
+    )
+  }
+
   if (force || !record.registeredAt) {
     record = renewInferenceKey(key, record, { now })
     try {
@@ -254,7 +285,17 @@ async function ensureInstallationReadyUnlocked({ key, auth, fetchImpl, now, forc
         now,
         signal,
       })
-      record = saveIfKeyStable(key, { ...record, registeredAt: now(), registrationStatus: out?.response?.status ?? 200 }, "设备注册")
+      record = saveIfKeyStable(
+        key,
+        {
+          ...record,
+          registeredAt: now(),
+          registrationStatus: out?.response?.status ?? 200,
+          registrationBackoffUntil: 0,
+          registrationBackoffAttempts: 0,
+        },
+        "设备注册",
+      )
     } catch (error) {
       // 注册失败就把 inference 钥换回旧的一对（renewInferenceKey 留在 previous* 槽里）：
       // 否则盘上留着一把服务端从未登记的新公钥，而已签发的票仍绑在旧公钥上，
@@ -276,6 +317,16 @@ async function ensureInstallationReadyUnlocked({ key, auth, fetchImpl, now, forc
           detail: String(error?.message ?? ""),
         })
       }
+      // 非绑定冲突的注册失败：记录退避，下次请求在窗口内不再重打注册端点，
+      // 避免网络抖动时把注册端点锤出风暴。
+      const attempts = Number(record.registrationBackoffAttempts ?? 0) + 1
+      const backoffMs = computeRegistrationBackoffMs(attempts)
+      record = saveIfKeyStable(key, {
+        ...record,
+        registrationBackoffUntil: now() + backoffMs,
+        registrationBackoffAttempts: attempts,
+        registrationBackoffLastError: String(error?.message ?? "").slice(0, 200),
+      }, "注册失败退避")
       throw error
     }
   }
